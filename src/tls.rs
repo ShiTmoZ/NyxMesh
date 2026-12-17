@@ -1,0 +1,432 @@
+use crate::identity::Identity;
+use anyhow::{Context, Result};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::ring;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+/// Shared bidirectional raw-IP packet tunnel handle produced by HTTP/3 or HTTP/2 transports.
+pub struct ActiveTunnel {
+    pub tx_to_tunnel: mpsc::Sender<Vec<u8>>,
+    pub rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
+    pub transport_label: String,
+    pub gateway: std::net::SocketAddr,
+    pub sni: String,
+    pub rtt_ms: u64,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ActiveTunnel {
+    pub fn new(
+        tx_to_tunnel: mpsc::Sender<Vec<u8>>,
+        rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
+        transport_label: String,
+        gateway: std::net::SocketAddr,
+        sni: String,
+        rtt_ms: u64,
+        tasks: Vec<JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            tx_to_tunnel,
+            rx_from_tunnel,
+            transport_label,
+            gateway,
+            sni,
+            rtt_ms,
+            tasks,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        mpsc::Sender<Vec<u8>>,
+        mpsc::Receiver<Vec<u8>>,
+        String,
+        std::net::SocketAddr,
+        String,
+        u64,
+        Vec<JoinHandle<()>>,
+    ) {
+        (
+            self.tx_to_tunnel,
+            self.rx_from_tunnel,
+            self.transport_label,
+            self.gateway,
+            self.sni,
+            self.rtt_ms,
+            self.tasks,
+        )
+    }
+}
+
+/// Custom certificate verifier permitting arbitrary outer SNI masquerading while
+/// still validating TLS 1.2/1.3 handshake signatures and enforcing client mTLS.
+#[derive(Debug)]
+struct EdgeSniVerifier {
+    schemes: Vec<SignatureScheme>,
+}
+
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    ring::default_provider()
+}
+
+impl EdgeSniVerifier {
+    fn new() -> Self {
+        let provider = ring_provider();
+        Self {
+            schemes: provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+        }
+    }
+}
+
+impl ServerCertVerifier for EdgeSniVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &ring_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &ring_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes.clone()
+    }
+}
+
+/// Build rustls `ClientConfig` with MASQUE mTLS client certificate and SNI override support.
+pub fn build_masque_tls_config(identity: &Identity, alpn: &[&[u8]]) -> Result<ClientConfig> {
+    let (certs, key) = identity.rustls_client_auth()?;
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .context("failed to select TLS protocol versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+        .with_client_auth_cert(certs, key)
+        .context("failed to attach P-256 MASQUE mTLS client certificate")?;
+
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    cfg.enable_early_data = false;
+    Ok(cfg)
+}
+
+/// Build standard WebPKI-verified TLS config for in-tunnel HTTPS verification.
+pub fn build_webpki_tls_config() -> Result<Arc<ClientConfig>> {
+    let root_store = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .context("failed to select TLS protocol versions")?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// Encode an integer as an RFC 9000 QUIC Variable-Length Integer.
+pub fn encode_varint(val: u64, out: &mut Vec<u8>) {
+    if val < (1 << 6) {
+        out.push(val as u8);
+    } else if val < (1 << 14) {
+        let v = (val as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if val < (1 << 30) {
+        let v = (val as u32) | 0x8000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        let v = (val & 0x3FFF_FFFF_FFFF_FFFF) | 0xC000_0000_0000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// Decode an RFC 9000 QUIC Variable-Length Integer. Returns `(value, bytes_consumed)`.
+pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let &first = buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut val = (first & 0x3F) as u64;
+    for &b in &buf[1..len] {
+        val = (val << 8) | (b as u64);
+    }
+    Some((val, len))
+}
+
+/// Encode an RFC 9297 DATAGRAM capsule (`type=0x00`, `context_id=0x00`) wrapping an IP packet.
+pub fn encode_datagram_capsule(ip_packet: &[u8]) -> Vec<u8> {
+    let payload_len = 1 + ip_packet.len(); // context_id=0x00 (1 byte varint) + packet
+    let mut out = Vec::with_capacity(4 + payload_len);
+    encode_varint(0x00, &mut out); // Capsule Type: DATAGRAM
+    encode_varint(payload_len as u64, &mut out);
+    encode_varint(0x00, &mut out); // Context ID: 0
+    out.extend_from_slice(ip_packet);
+    out
+}
+
+/// Attempt to consume one RFC 9297 capsule from `buf`.
+/// Returns `Ok(Some((capsule_type, payload, consumed)))`, or `Ok(None)` if incomplete.
+pub fn decode_capsule(buf: &[u8]) -> Result<Option<(u64, &[u8], usize)>> {
+    let Some((cap_type, t_len)) = decode_varint(buf) else {
+        return Ok(None);
+    };
+    let Some((cap_len, l_len)) = decode_varint(&buf[t_len..]) else {
+        return Ok(None);
+    };
+    let header_len = t_len + l_len;
+    let total_len = header_len + cap_len as usize;
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+    Ok(Some((cap_type, &buf[header_len..total_len], total_len)))
+}
+
+/// Encode QPACK static-table header block for HTTP/3 Extended `CONNECT` (`connect-ip`).
+pub fn encode_connect_ip_qpack() -> Vec<u8> {
+    let mut block = Vec::with_capacity(96);
+    // Required Insert Count = 0, Delta Base = 0
+    block.push(0x00);
+    block.push(0x00);
+
+    // RFC 9204 Appendix A static indexed lines:
+    // 15 => :method CONNECT (0xC0 | 15 = 0xCF)
+    block.push(0xCF);
+    // 23 => :scheme https (0xC0 | 23 = 0xD7)
+    block.push(0xD7);
+    // 1 => :path / (0xC0 | 1 = 0xC1)
+    block.push(0xC1);
+
+    // Literal field lines with literal names (RFC 9204 §4.5.6: 001 N=0 H=0 NameLen(3+))
+    push_qpack_literal(&mut block, b":authority", b"cloudflareaccess.com");
+    push_qpack_literal(&mut block, b":protocol", b"connect-ip");
+    push_qpack_literal(&mut block, b"capsule-protocol", b"?1");
+    block
+}
+
+fn push_qpack_prefix_int(out: &mut Vec<u8>, first_byte_mask: u8, prefix_bits: u8, mut val: usize) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if val < max_prefix {
+        out.push(first_byte_mask | (val as u8));
+    } else {
+        out.push(first_byte_mask | (max_prefix as u8));
+        val -= max_prefix;
+        while val >= 128 {
+            out.push(((val & 0x7F) as u8) | 0x80);
+            val >>= 7;
+        }
+        out.push(val as u8);
+    }
+}
+
+fn push_qpack_literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    // 0b0010_0000 = 0x20, N=0, H=0, 3-bit prefix
+    push_qpack_prefix_int(out, 0x20, 3, name.len());
+    out.extend_from_slice(name);
+    // H=0, 7-bit prefix
+    push_qpack_prefix_int(out, 0x00, 7, value.len());
+    out.extend_from_slice(value);
+}
+
+fn read_qpack_prefix_int(buf: &[u8], prefix_bits: u8) -> Option<(usize, usize)> {
+    let &first = buf.first()?;
+    let max_prefix = (1usize << prefix_bits) - 1;
+    let mut val = (first as usize) & max_prefix;
+    let mut idx = 1usize;
+    if val < max_prefix {
+        return Some((val, idx));
+    }
+    let mut shift = 0usize;
+    loop {
+        let &b = buf.get(idx)?;
+        idx += 1;
+        val += ((b & 0x7F) as usize) << shift;
+        if b & 0x80 == 0 {
+            return Some((val, idx));
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+/// Extract HTTP `:status` code from a QPACK response header block (supports static index & plain literals).
+pub fn decode_qpack_status(block: &[u8]) -> Option<u16> {
+    if block.len() < 2 {
+        return None;
+    }
+    // Skip Required Insert Count & Delta Base prefix integers
+    let (_, c1) = read_qpack_prefix_int(block, 8)?;
+    let (_, c2) = read_qpack_prefix_int(block.get(c1..)?, 7)?;
+    let mut pos = c1 + c2;
+
+    while pos < block.len() {
+        let b = block[pos];
+        if b & 0x80 != 0 {
+            // Indexed Field Line: 1 | T | Index(6+)
+            let static_table = (b & 0x40) != 0;
+            let (idx, used) = read_qpack_prefix_int(&block[pos..], 6)?;
+            pos += used;
+            if static_table {
+                if let Some(status) = static_status_for_index(idx) {
+                    return Some(status);
+                }
+            }
+        } else if b & 0x40 != 0 {
+            // Literal Field Line With Name Reference: 01 | N | T | NameIndex(4+)
+            let static_table = (b & 0x10) != 0;
+            let (name_idx, used) = read_qpack_prefix_int(&block[pos..], 4)?;
+            pos += used;
+            let huff = (*block.get(pos)? & 0x80) != 0;
+            let (vlen, vused) = read_qpack_prefix_int(block.get(pos..)?, 7)?;
+            pos += vused;
+            let val = block.get(pos..pos + vlen)?;
+            pos += vlen;
+            if static_table && is_static_status_index(name_idx) && !huff {
+                if let Ok(code) = std::str::from_utf8(val).ok()?.parse::<u16>() {
+                    return Some(code);
+                }
+            }
+        } else if b & 0x20 != 0 {
+            // Literal Field Line With Literal Name: 001 | N | H | NameLen(3+)
+            let name_huff = (b & 0x08) != 0;
+            let (nlen, nused) = read_qpack_prefix_int(&block[pos..], 3)?;
+            pos += nused;
+            let name = block.get(pos..pos + nlen)?;
+            pos += nlen;
+            let val_huff = (*block.get(pos)? & 0x80) != 0;
+            let (vlen, vused) = read_qpack_prefix_int(block.get(pos..)?, 7)?;
+            pos += vused;
+            let val = block.get(pos..pos + vlen)?;
+            pos += vlen;
+            if !name_huff && !val_huff && name == b":status" {
+                if let Ok(code) = std::str::from_utf8(val).ok()?.parse::<u16>() {
+                    return Some(code);
+                }
+            }
+        } else if b & 0x10 != 0 {
+            // Indexed Field Line With Post-Base Index (4+)
+            let (_, used) = read_qpack_prefix_int(&block[pos..], 4)?;
+            pos += used;
+        } else {
+            // Literal Field Line With Post-Base Name Reference (3+)
+            let (_, used) = read_qpack_prefix_int(&block[pos..], 3)?;
+            pos += used;
+            let (vlen, vused) = read_qpack_prefix_int(block.get(pos..)?, 7)?;
+            pos += vused;
+            pos += vlen;
+        }
+    }
+    None
+}
+
+fn static_status_for_index(idx: usize) -> Option<u16> {
+    match idx {
+        24 => Some(103),
+        25 => Some(200),
+        26 => Some(304),
+        27 => Some(404),
+        28 => Some(503),
+        63 => Some(100),
+        64 => Some(204),
+        65 => Some(206),
+        66 => Some(302),
+        67 => Some(400),
+        68 => Some(403),
+        69 => Some(421),
+        70 => Some(425),
+        71 => Some(500),
+        _ => None,
+    }
+}
+
+fn is_static_status_index(idx: usize) -> bool {
+    matches!(idx, 24..=28 | 63..=71)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_roundtrip_all_widths() {
+        for &v in &[0u64, 1, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, 9_999_999_999]
+        {
+            let mut buf = Vec::new();
+            encode_varint(v, &mut buf);
+            let (decoded, used) = decode_varint(&buf).expect("decode varint");
+            assert_eq!(decoded, v);
+            assert_eq!(used, buf.len());
+        }
+    }
+
+    #[test]
+    fn datagram_capsule_roundtrip_and_partial() {
+        let ip = vec![0x45, 0x00, 0x00, 0x20, 0xaa, 0xbb];
+        let encoded = encode_datagram_capsule(&ip);
+        assert!(decode_capsule(&encoded[..encoded.len() - 1])
+            .unwrap()
+            .is_none());
+        let (cap_type, payload, consumed) = decode_capsule(&encoded).unwrap().unwrap();
+        assert_eq!(cap_type, 0x00);
+        assert_eq!(consumed, encoded.len());
+        let (ctx, ctx_len) = decode_varint(payload).unwrap();
+        assert_eq!(ctx, 0);
+        assert_eq!(&payload[ctx_len..], ip.as_slice());
+    }
+
+    #[test]
+    fn qpack_connect_ip_and_status_decode() {
+        let req = encode_connect_ip_qpack();
+        assert_eq!(&req[0..5], &[0x00, 0x00, 0xCF, 0xD7, 0xC1]);
+        assert!(req.windows(b"connect-ip".len()).any(|w| w == b"connect-ip"));
+
+        // Static indexed :status 200 -> [0x00, 0x00, 0xD9]
+        assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xD9]), Some(200));
+        // Static indexed :status 403 -> idx 68 => 0xC0 | 63 (=0xFF), 68 - 63 = 5
+        assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xFF, 0x05]), Some(403));
+        // Literal :status 200
+        let mut lit = vec![0x00, 0x00];
+        push_qpack_literal(&mut lit, b":status", b"200");
+        assert_eq!(decode_qpack_status(&lit), Some(200));
+    }
+}

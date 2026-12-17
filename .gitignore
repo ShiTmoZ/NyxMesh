@@ -1,0 +1,22 @@
+# Build artifacts
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Local identity & cached state (sensitive credentials)
+nyxmesh-identity.toml
+nyxmesh-cache.toml
+*-identity.toml
+*-cache.toml
+*.pem
+*.key
+*.log
+
+# Exported runtime configs
+*.yaml
+*.yml
+!/.github/**
+
+# OS files
+.DS_Store
+Thumbs.db

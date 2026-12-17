@@ -1,0 +1,45 @@
+[package]
+name = "nyxmesh"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Adaptive MASQUE (HTTP/3 & HTTP/2) tunneling engine with upload-aware gateway hunting and DPI evasion"
+repository = "https://github.com/ShiTmoZ/NyxMesh"
+readme = "README.md"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+rcgen = { version = "0.13", features = ["crypto", "ring"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+base64 = "0.22"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinInet"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
