@@ -31,9 +31,14 @@ pub struct TunnelStackHandle {
 
 pub struct TunnelStack {
     pub handle: TunnelStackHandle,
-    reactor_task: JoinHandle<()>,
+    reactor_task: JoinHandle<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)>,
     tunnel_tasks: Vec<JoinHandle<()>>,
     exit_tx: Option<oneshot::Sender<()>>,
+    transport_label: String,
+    gateway: SocketAddr,
+    sni: String,
+    rtt_ms: u64,
+    max_inner_mtu: Option<u16>,
 }
 
 impl TunnelStack {
@@ -49,9 +54,9 @@ impl TunnelStack {
             tx_to_tunnel,
             rx_from_tunnel,
             transport_label,
-            _gateway,
-            _sni,
-            _rtt_ms,
+            gateway,
+            sni,
+            rtt_ms,
             tasks,
         ) = tunnel.into_parts();
 
@@ -84,7 +89,7 @@ impl TunnelStack {
                 notify_clone,
                 exit_rx,
             )
-            .await;
+            .await
         });
 
         Ok(Self {
@@ -95,7 +100,49 @@ impl TunnelStack {
             reactor_task,
             tunnel_tasks: tasks,
             exit_tx: Some(exit_tx),
+            transport_label,
+            gateway,
+            sni,
+            rtt_ms,
+            max_inner_mtu: tunnel_max_mtu,
         })
+    }
+
+    /// Cleanly stop the probe reactor and reclaim the live underlying tunnel without reconnecting.
+    pub async fn into_tunnel(mut self) -> Result<ActiveTunnel> {
+        if let Some(tx) = self.exit_tx.take() {
+            let _ = tx.send(());
+        }
+        let reclaimed = tokio::time::timeout(Duration::from_secs(2), &mut self.reactor_task).await;
+        let (tx_to_tunnel, mut rx_from_tunnel) = match reclaimed {
+            Ok(Ok(ch)) => ch,
+            Ok(Err(e)) => {
+                for t in &self.tunnel_tasks {
+                    t.abort();
+                }
+                anyhow::bail!("probe reactor join error: {}", e);
+            }
+            Err(_) => {
+                self.reactor_task.abort();
+                for t in &self.tunnel_tasks {
+                    t.abort();
+                }
+                anyhow::bail!("timed out reclaiming live tunnel from probe reactor");
+            }
+        };
+
+        while rx_from_tunnel.try_recv().is_ok() {}
+
+        Ok(ActiveTunnel::new(
+            tx_to_tunnel,
+            rx_from_tunnel,
+            self.transport_label,
+            self.gateway,
+            self.sni,
+            self.rtt_ms,
+            self.tunnel_tasks,
+        )
+        .with_max_inner_mtu(self.max_inner_mtu))
     }
 
     pub fn shutdown(mut self) {
@@ -360,7 +407,7 @@ async fn run_reactor(
     mut cmd_rx: mpsc::Receiver<StackCommand>,
     stack_notify: Arc<Notify>,
     mut exit_rx: oneshot::Receiver<()>,
-) {
+) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
     let mut device = ChannelIpDevice {
         rx_queue: VecDeque::with_capacity(256),
         tx_queue: VecDeque::with_capacity(256),
@@ -684,6 +731,8 @@ async fn run_reactor(
             _ = tokio::time::sleep(poll_wait) => {}
         }
     }
+
+    (tx_to_tunnel, rx_from_tunnel)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,5 +950,35 @@ mod tests {
 
         let ips = parse_dns_response(&resp).expect("parse dns response");
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(104, 16, 132, 229))]);
+    }
+
+    #[tokio::test]
+    async fn tunnel_stack_into_tunnel_reclaims_live_channels() {
+        let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(16);
+        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(16);
+        let id = Identity::synthetic_for_test().expect("synthetic identity");
+        let tun = ActiveTunnel::new(
+            tx_out,
+            rx_in,
+            "h3+stun".into(),
+            "162.159.199.2:443".parse().unwrap(),
+            "chatgpt.com".into(),
+            250,
+            Vec::new(),
+        )
+        .with_max_inner_mtu(Some(1176));
+
+        let stack = TunnelStack::start(tun, &id, 1280).expect("start stack");
+        // Seed a stale packet to verify into_tunnel() drains leftover probe packets cleanly.
+        tx_in.send(vec![0x45, 0x00, 0x00, 0x14]).await.unwrap();
+
+        let reclaimed = stack.into_tunnel().await.expect("reclaim tunnel");
+        assert_eq!(reclaimed.gateway, "162.159.199.2:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(reclaimed.max_inner_mtu, Some(1176));
+
+        let (tx_live, mut rx_live, ..) = reclaimed.into_parts();
+        assert!(rx_live.try_recv().is_err());
+        tx_live.send(vec![1, 2, 3, 4]).await.unwrap();
+        assert_eq!(rx_out.recv().await.unwrap(), vec![1, 2, 3, 4]);
     }
 }
