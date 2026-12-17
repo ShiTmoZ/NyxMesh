@@ -45,19 +45,26 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Register(args) => {
-            let id = Identity::load_or_register(&args.identity, args.force).await?;
+            let id =
+                Identity::load_or_register(&args.identity, args.force, args.reg_proxy.as_deref())
+                    .await?;
             println!("Device ID   : {}", id.device_id);
             println!("Client IPv4 : {}", id.ipv4);
             println!("Client IPv6 : {}", id.ipv6);
             println!("Saved TOML  : {}", args.identity.display());
         }
         Commands::Hunt(args) => {
-            let id = Identity::load_or_register(&args.common.identity, false).await?;
+            let id = Identity::load_or_register(
+                &args.common.identity,
+                false,
+                args.common.reg_proxy.as_deref(),
+            )
+            .await?;
             let results = hunt_gateways(&args.common, &id).await?;
             println!("{}", format_scoreboard(&results));
         }
         Commands::ExportClash(args) => {
-            let id = Identity::load_or_register(&args.identity, false).await?;
+            let id = Identity::load_or_register(&args.identity, false, None).await?;
             let cache = GatewayCache::load(&args.cache).unwrap_or_default();
             export_clash_yaml(&id, &cache.gateways, &args.output)?;
             println!(
@@ -86,7 +93,12 @@ async fn main() -> Result<()> {
                     rep.mbps
                 );
             } else {
-                let id = Identity::load_or_register(&args.common.identity, false).await?;
+                let id = Identity::load_or_register(
+                    &args.common.identity,
+                    false,
+                    args.common.reg_proxy.as_deref(),
+                )
+                .await?;
                 let (tunnel, meta) = establish_best_tunnel(&args.common, &id).await?;
                 let stack = TunnelStack::start(tunnel, &id, args.common.mtu)?;
                 println!(
@@ -120,7 +132,12 @@ async fn main() -> Result<()> {
 }
 
 async fn run_engine(args: cli::RunArgs) -> Result<()> {
-    let identity = Identity::load_or_register(&args.common.identity, false).await?;
+    let identity = Identity::load_or_register(
+        &args.common.identity,
+        false,
+        args.common.reg_proxy.as_deref(),
+    )
+    .await?;
     let (tunnel, meta) = establish_best_tunnel(&args.common, &identity).await?;
 
     info!(

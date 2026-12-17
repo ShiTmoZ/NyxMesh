@@ -162,6 +162,19 @@ pub fn build_webpki_tls_config() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// Build TLS config without client certificate allowing SNI override for anti-DPI HTTP/1.1 registration.
+pub fn build_registration_tls_config() -> Result<Arc<ClientConfig>> {
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .context("failed to select TLS protocol versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.enable_early_data = false;
+    Ok(Arc::new(cfg))
+}
+
 /// Encode an integer as an RFC 9000 QUIC Variable-Length Integer.
 pub fn encode_varint(val: u64, out: &mut Vec<u8>) {
     if val < (1 << 6) {

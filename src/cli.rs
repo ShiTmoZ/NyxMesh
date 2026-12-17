@@ -151,6 +151,10 @@ pub struct TransportArgs {
     #[arg(long)]
     pub no_cache: bool,
 
+    /// Optional proxy URL (e.g. socks5h://127.0.0.1:1080) used only for initial WARP registration
+    #[arg(long)]
+    pub reg_proxy: Option<String>,
+
     /// Inner tunnel MTU
     #[arg(long, default_value_t = 1280)]
     pub mtu: u16,
@@ -203,6 +207,10 @@ pub struct RegisterArgs {
     /// Force registering a fresh device identity even if the file already exists
     #[arg(long)]
     pub force: bool,
+
+    /// Optional proxy URL (e.g. socks5h://127.0.0.1:1080) used only for initial WARP registration
+    #[arg(long)]
+    pub reg_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]

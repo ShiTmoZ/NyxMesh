@@ -1,6 +1,6 @@
 [package]
 name = "nyxmesh"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Adaptive MASQUE (HTTP/3 & HTTP/2) tunneling engine with upload-aware gateway hunting and DPI evasion"

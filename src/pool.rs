@@ -35,6 +35,22 @@ pub const EXTENDED_MASQUE_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
 /// Cloudflare MASQUE IPv6 /48 bases (`2606:4700:103::/48`, `2606:4700:104::/48`).
 pub const MASQUE_V6_BASES: &[u16] = &[0x0103, 0x0104];
 
+/// Verified priority IPv4 anycast anchors ordered by empirical reliability.
+pub const PRIORITY_V4_ANCHORS: &[Ipv4Addr] = &[
+    Ipv4Addr::new(162, 159, 198, 2),
+    Ipv4Addr::new(162, 159, 199, 1),
+    Ipv4Addr::new(162, 159, 199, 2),
+    Ipv4Addr::new(162, 159, 198, 1),
+];
+
+/// Verified priority IPv6 anycast anchors.
+pub const PRIORITY_V6_ANCHORS: &[Ipv6Addr] = &[
+    Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 1),
+    Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 2),
+    Ipv6Addr::new(0x2606, 0x4700, 0x0104, 0, 0, 0, 0, 1),
+    Ipv6Addr::new(0x2606, 0x4700, 0x0104, 0, 0, 0, 0, 2),
+];
+
 /// Standard MASQUE ports ordered by empirical reliability (443 carries highest weight).
 pub const MASQUE_PORTS: &[u16] = &[443, 8443, 4500, 500, 1701, 4443, 8095];
 
@@ -146,10 +162,20 @@ pub async fn build_candidate_pool(
 
     let mut rng = rand::thread_rng();
 
-    // 3. Well-known primary anycast anchors (.1 / .2 on 162.159.198-199) + random CIDR samples
+    // 3. Verified priority IPv4 anycast anchors across all 7 MASQUE ports + random CIDR samples
     if matches!(ip_family, IpFamily::V4 | IpFamily::Dual) {
+        // Port 443 first on all 4 verified anchors
+        for &v4 in PRIORITY_V4_ANCHORS {
+            raw.push((SocketAddr::new(IpAddr::V4(v4), 443), "anchor-v4"));
+        }
+        // All secondary verified MASQUE ports on top 3 anchors
+        for &v4 in &PRIORITY_V4_ANCHORS[..3] {
+            for &port in &MASQUE_PORTS[1..] {
+                raw.push((SocketAddr::new(IpAddr::V4(v4), port), "anchor-v4-port"));
+            }
+        }
         for &(prefix, _, _) in PRIMARY_MASQUE_V4_PREFIXES {
-            for anchor in [1u8, 2, 3, 4] {
+            for anchor in [3u8, 4] {
                 let ip = IpAddr::V4(Ipv4Addr::new(prefix[0], prefix[1], prefix[2], anchor));
                 raw.push((SocketAddr::new(ip, 443), "cidr-anchor"));
             }
@@ -172,29 +198,34 @@ pub async fn build_candidate_pool(
     }
 
     if matches!(ip_family, IpFamily::V6 | IpFamily::Dual) {
+        for &v6 in PRIORITY_V6_ANCHORS {
+            raw.push((SocketAddr::new(IpAddr::V6(v6), 443), "anchor-v6"));
+        }
+        for &v6 in &PRIORITY_V6_ANCHORS[..2] {
+            for &port in &MASQUE_PORTS[1..] {
+                raw.push((SocketAddr::new(IpAddr::V6(v6), port), "anchor-v6-port"));
+            }
+        }
+
         let sample_target = (count / 2).max(16);
         for i in 0..sample_target {
             let net_word = MASQUE_V6_BASES[i % MASQUE_V6_BASES.len()];
-            let ip = if i < 4 {
-                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, net_word, 0, 0, 0, 0, (i as u16) + 1))
-            } else {
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2606,
-                    0x4700,
-                    net_word,
-                    rng.gen(),
-                    rng.gen(),
-                    rng.gen(),
-                    rng.gen(),
-                    rng.gen_range(1..=0xfffe),
-                ))
-            };
+            let ip = IpAddr::V6(Ipv6Addr::new(
+                0x2606,
+                0x4700,
+                net_word,
+                rng.gen(),
+                rng.gen(),
+                rng.gen(),
+                rng.gen(),
+                rng.gen_range(1..=0xfffe),
+            ));
             let port = pick_weighted_port(&mut rng);
             raw.push((SocketAddr::new(ip, port), "cidr-v6"));
         }
     }
 
-    // Deduplicate SocketAddrs preserving priority order for anchors/files/DNS, then shuffle tail
+    // Deduplicate SocketAddrs preserving priority order for files/DNS/anchors, then shuffle tail
     let mut seen_addrs = HashSet::new();
     let mut deduped = Vec::new();
     for item in raw {
@@ -203,24 +234,40 @@ pub async fn build_candidate_pool(
         }
     }
 
-    // Pair with SNIs while prioritizing port 443 and diverse SNIs
+    // Pair with SNIs while prioritizing port 443 and `www.chess.com` on IPv6
+    let chess_sni = snis
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case("www.chess.com"))
+        .cloned();
     let mut candidates = Vec::new();
     for (idx, (addr, source)) in deduped.into_iter().enumerate() {
-        let sni = snis[idx % snis.len()].clone();
-        candidates.push(Candidate { addr, sni, source });
+        let primary_sni = if addr.is_ipv6() {
+            chess_sni
+                .clone()
+                .unwrap_or_else(|| snis[idx % snis.len()].clone())
+        } else {
+            snis[idx % snis.len()].clone()
+        };
+        candidates.push(Candidate {
+            addr,
+            sni: primary_sni.clone(),
+            source,
+        });
         // Also test the second SNI on port-443 anchors if pool is still below target
         if addr.port() == 443 && snis.len() > 1 && candidates.len() < count {
             let alt_sni = snis[(idx + 1) % snis.len()].clone();
-            candidates.push(Candidate {
-                addr,
-                sni: alt_sni,
-                source,
-            });
+            if alt_sni != primary_sni {
+                candidates.push(Candidate {
+                    addr,
+                    sni: alt_sni,
+                    source,
+                });
+            }
         }
     }
 
     // Keep priority items near the front, shuffle remainder
-    let split_at = candidates.len().min(6);
+    let split_at = candidates.len().min(12);
     candidates[split_at..].shuffle(&mut rng);
     candidates.truncate(count.max(1));
     Ok(candidates)
@@ -279,5 +326,25 @@ mod tests {
         assert!(pool.len() <= 20);
         assert!(pool.iter().all(|c| c.addr.is_ipv4()));
         assert!(pool.iter().any(|c| c.addr.port() == 443));
+        assert!(pool[..pool.len().min(12)]
+            .iter()
+            .any(|c| c.addr == "162.159.198.2:443".parse::<SocketAddr>().unwrap()));
+        assert!(pool[..pool.len().min(12)]
+            .iter()
+            .any(|c| c.addr == "162.159.199.1:443".parse::<SocketAddr>().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn pool_v6_prioritizes_anchors_and_chess_sni() {
+        let snis = parse_sni_list("chatgpt.com,www.chess.com");
+        let pool = build_candidate_pool(IpFamily::V6, &snis, None, 16)
+            .await
+            .expect("pool build v6");
+        assert!(!pool.is_empty());
+        assert!(pool.iter().all(|c| c.addr.is_ipv6()));
+        assert!(pool[..pool.len().min(12)]
+            .iter()
+            .any(|c| c.addr == "[2606:4700:103::1]:443".parse::<SocketAddr>().unwrap()));
+        assert_eq!(pool[0].sni, "www.chess.com");
     }
 }
