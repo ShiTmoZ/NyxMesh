@@ -165,12 +165,18 @@ async fn main() -> Result<()> {
         Commands::Run(args) => {
             run_engine(args).await?;
         }
+        Commands::Tun(args) => {
+            run_tun_engine(args).await?;
+        }
     }
 
     Ok(())
 }
 
 async fn run_engine(args: cli::RunArgs) -> Result<()> {
+    if args.tun {
+        tun::preflight_check()?;
+    }
     let ov = reg_overrides_from_common(&args.common);
     let identity = Identity::load_or_register(&args.common.identity, false, &ov).await?;
     let (tunnel, meta) = establish_best_tunnel(&args.common, &identity).await?;
@@ -189,8 +195,13 @@ async fn run_engine(args: cli::RunArgs) -> Result<()> {
         return tun::run_tun_mode(
             tunnel,
             &identity,
-            args.wintun_dll.as_deref(),
-            meta.gateway,
+            tun::TunOptions {
+                wintun_dll: args.wintun_dll.as_deref(),
+                adapter_name: "NyxMesh",
+                dns: "1.1.1.1,1.0.0.1",
+                bypass_lan: true,
+                mtu: args.common.mtu,
+            },
         )
         .await;
     }
@@ -288,4 +299,34 @@ async fn run_engine(args: cli::RunArgs) -> Result<()> {
         st.shutdown();
     }
     Ok(())
+}
+
+async fn run_tun_engine(args: cli::TunArgs) -> Result<()> {
+    tun::preflight_check()?;
+    let ov = reg_overrides_from_common(&args.common);
+    let identity = Identity::load_or_register(&args.common.identity, false, &ov).await?;
+    let (tunnel, meta) = establish_best_tunnel(&args.common, &identity).await?;
+
+    info!(
+        gateway = %meta.gateway,
+        transport = %meta.transport,
+        opener = %meta.opener,
+        fragment = meta.fragmented,
+        sni = %meta.sni,
+        rtt_ms = meta.rtt_ms,
+        "TUN transport ready"
+    );
+
+    tun::run_tun_mode(
+        tunnel,
+        &identity,
+        tun::TunOptions {
+            wintun_dll: args.wintun_dll.as_deref(),
+            adapter_name: &args.adapter_name,
+            dns: &args.dns,
+            bypass_lan: args.bypass_lan,
+            mtu: args.common.mtu,
+        },
+    )
+    .await
 }

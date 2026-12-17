@@ -1,6 +1,6 @@
 [package]
 name = "nyxmesh"
-version = "2.0.2"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
 description = "Adaptive MASQUE (HTTP/3 & HTTP/2) & WireGuard/AmneziaWG tunneling engine with upload-aware gateway hunting, native ECH, and DPI evasion"

@@ -22,6 +22,9 @@ pub enum Commands {
     /// Connect to tunnel and expose local SOCKS5 / HTTP CONNECT proxies (or --tun virtual NIC)
     Run(RunArgs),
 
+    /// Connect full-system Layer-3 VPN tunnel (routes all Windows TCP/UDP/ICMP traffic via embedded Wintun)
+    Tun(TunArgs),
+
     /// Hunt gateways across MASQUE H3/H2 & WireGuard/AWG and verify real upload throughput
     Hunt(HuntArgs),
 
@@ -335,6 +338,28 @@ pub struct RunArgs {
     /// Optional path to wintun.dll for --tun mode
     #[arg(long)]
     pub wintun_dll: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct TunArgs {
+    #[command(flatten)]
+    pub common: TransportArgs,
+
+    /// Optional custom path to wintun.dll (release Windows binaries embed signed wintun.dll automatically)
+    #[arg(long)]
+    pub wintun_dll: Option<PathBuf>,
+
+    /// Virtual TUN adapter interface name
+    #[arg(long, default_value = "NyxMesh")]
+    pub adapter_name: String,
+
+    /// Comma-separated DNSv4 servers assigned to the TUN interface
+    #[arg(long, default_value = "1.1.1.1,1.0.0.1")]
+    pub dns: String,
+
+    /// Keep private LAN subnets (10.0.0.0/8, 192.168.0.0/16) on physical adapter
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub bypass_lan: bool,
 }
 
 #[derive(Debug, Clone, Args)]

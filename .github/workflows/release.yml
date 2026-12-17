@@ -44,6 +44,24 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Fetch and verify official signed Wintun DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zipPath = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          $extPath = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1'
+          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zipPath -UseBasicParsing
+          $zipSha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          if ($zipSha -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw "Unexpected wintun zip SHA-256: $zipSha"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extPath -Force
+          $dllPath = Join-Path $extPath 'wintun\bin\amd64\wintun.dll'
+          $dllSha = (Get-FileHash $dllPath -Algorithm SHA256).Hash.ToLower()
+          if ($dllSha -ne 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce') {
+            throw "Unexpected wintun.dll SHA-256: $dllSha"
+          }
+          "NYXMESH_EMBED_WINTUN=$dllPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package artifact (Unix)
@@ -88,46 +106,30 @@ jobs:
           fi
           cd release-assets
           sha256sum * > SHA256SUMS.txt
-      - name: Generate bilingual release notes
+      - name: Generate English release notes
         run: |
           cat << EOF > release-notes.md
           # NyxMesh ${GITHUB_REF_NAME} — Linux & Windows Release
 
-          ## English
+          **NyxMesh** is a standalone, single-binary adaptive tunneling engine written in pure Rust (`x86_64` for **Windows** and **Linux**) with zero external runtime dependencies.
 
-          **NyxMesh** is a standalone, single-binary adaptive tunneling engine written in pure Rust (`x86_64` for **Linux** and **Windows**) with zero runtime dependencies.
-
-          ### Included Transports & Anti-DPI Engine
-          - **MASQUE over HTTP/3 (QUIC/UDP):** `cf-connect-ip` + `SETTINGS 0x0276`, pre-handshake `STUN` / `QUIC v2` / `Noise` openers on the exact 5-tuple, `ObfuscatedUdpSocket` randomized Initial padding (`firewall` / `gfw` / `aggressive`), `--quic-split-initial`, safe `1200` MTU + automatic inner `smoltcp` MTU clamping, and multi-SNI masquerading.
-          - **MASQUE over HTTP/2 (TCP/TLS):** Standard `CONNECT cloudflareaccess.com:443` (`cf-connect-proto: cf-connect-ip`), TLS record splitting (`--tls-record-split`), TCP ClientHello fragmentation (`--fragment`), browser TLS profiles (`chrome`/`firefox`/`safari`), pure-Rust **Native ECH** (RFC 9180 HPKE + RFC 9460 DNS HTTPS TYPE 65) & **ECH GREASE**, and TCP desync (`--desync`).
-          - **WireGuard & AmneziaWG (`Noise_IKpsk2`):** Dual-device WARP provisioning, keyed `BLAKE2s-128` `mac1` + 3-byte `reserved` (`client_id`), AmneziaWG junk packets (`Jc/Jmin/Jmax`) & custom headers (`S1/S2`, `H1..H4`).
-          - **Upload-Aware Gateway Hunter & Failover:** Dedicated H3 (UDP anchors × 7 ports × SNIs), H2 (TCP/443 `/24`), and WG/AWG pools with real `/cdn-cgi/trace` (`warp=on`) + upload verification, `3×` reconnect retries, and `nyxmesh-cache.toml`.
-          - **Local Proxies & System Integration:** `socks5h://127.0.0.1:1080` & `http://127.0.0.1:8080` (`64 KiB` buffers, `1 MiB` TCP windows), Windows WinINET `--sysproxy` (auto `*.ir` bypass & `Ctrl+C` restore), Windows `--tun` (`wintun.dll`), plus `export-clash`, `export-ios`, and `server-gen`.
+          ### Highlights in ${GITHUB_REF_NAME}
+          - **Zero-Prerequisite Full-System Windows VPN (`nyxmesh.exe tun`):** Embeds the official SHA-256 verified signed `wintun.dll` directly inside `nyxmesh.exe`, uses Windows `GetBestRoute` for physical gateway & LAN bypass, dynamically clamps MTU from QUIC `max_datagram_size()`, configures DNS (`1.1.1.1`, `1.0.0.1`), and restores all routes cleanly on `Ctrl+C`.
+          - **MASQUE over HTTP/3 (QUIC/UDP):** `cf-connect-ip` + `SETTINGS 0x0276`, pre-handshake `STUN` (RFC 5389) / `QUIC v2` / `Noise` openers on the exact 5-tuple, `ObfuscatedUdpSocket` randomized padding (`firewall` / `gfw` / `aggressive`), `--quic-split-initial`, and safe `1200`-byte outer initial MTU.
+          - **MASQUE over HTTP/2 (TCP/TLS):** Standard `CONNECT cloudflareaccess.com:443` (`cf-connect-proto: cf-connect-ip`), TLS record splitting (`--tls-record-split`), ClientHello fragmentation (`--fragment`), browser TLS mimicry (`chrome`/`firefox`/`safari`), pure-Rust **Native ECH** (RFC 9180 HPKE + RFC 9460 DNS `HTTPS` TYPE 65) & **ECH GREASE**, and TCP desync (`--desync`).
+          - **WireGuard & AmneziaWG (`Noise_IKpsk2`):** Dual-device WARP registration (`api.devices.cloudflare.com`, no VPN needed), keyed `BLAKE2s-128` `mac1` + 3-byte `reserved` (`client_id`), junk packets (`Jc/Jmin/Jmax`) & custom headers (`S1/S2`, `H1..H4`).
+          - **Upload-Aware Gateway Hunter & Proxy Engine:** Dedicated H3, H2, and WG/AWG candidate pools verified with live HTTPS `/cdn-cgi/trace` (`warp=on`) + sustained upload checks, `3×` reconnect retries, local cache (`nyxmesh-cache.toml`), `socks5h://127.0.0.1:1080` + `http://127.0.0.1:8080` (`64 KiB` buffers, `1 MiB` TCP windows), and Windows `--sysproxy`.
 
           ### Quick Start
-          - **Windows:** Extract `nyxmesh-windows-x86_64.zip` and run:
+          - **Windows Full-System VPN (Run PowerShell as Administrator):**
+            Extract `nyxmesh-windows-x86_64.zip` and run:
+            `.\nyxmesh.exe tun`
+          - **Windows System Proxy (No Admin Required):**
             `.\nyxmesh.exe run --sysproxy`
-          - **Linux:** Extract `nyxmesh-linux-x86_64.tar.gz`, `chmod +x nyxmesh`, run `./nyxmesh run`, and route services/gateways via `ALL_PROXY=socks5h://127.0.0.1:1080` or `HTTPS_PROXY=http://127.0.0.1:8080`.
+          - **Linux Proxy (`socks5h://127.0.0.1:1080` & `http://127.0.0.1:8080`):**
+            Extract `nyxmesh-linux-x86_64.tar.gz`, `chmod +x nyxmesh`, and run `./nyxmesh run`
 
-          ---
-
-          ## فارسی
-
-          **NyxMesh** یک کلاینت و هسته تانلینگ ضدفیلترینگ مستقل به زبان Rust خالص برای **لینوکس** و **ویندوز** (`x86_64`) است که تنها با یک فایل اجرایی و بدون نیاز به پیش‌نیاز اجرا می‌شود.
-
-          ### قابلیت‌ها و روش‌های کلیدی
-          - **MASQUE HTTP/3 (QUIC/UDP):** پشتیبانی از `cf-connect-ip` و `SETTINGS 0x0276`، اوپنرهای پیش از هندشیک (`STUN`، `QUIC v2`، `Noise`) روی همان 5-tuple، نویزپاشی و پدینگ تصادفی بسته‌های Initial، حالت `--quic-split-initial`، و کلمپ هوشمند MTU درون پشته `smoltcp`.
-          - **MASQUE HTTP/2 (TCP/TLS):** هندشیک استاندارد `CONNECT` کلودفلر، شکستن رکورد TLS (`--tls-record-split`)، فرگمنت ClientHello (`--fragment`)، تقلید پروفایل مرورگرها، **Native ECH** و **ECH GREASE**، و حالت `--desync`.
-          - **WireGuard و AmneziaWG:** ثبت‌نام دوگانه مستقل بدون نیاز به VPN اولیه (`api.devices.cloudflare.com`)، محاسبه دقیق `BLAKE2s-128 mac1` + بایت‌های `reserved`، و بسته‌های Junk/هدرهای سفارشی AmneziaWG.
-          - **هانت آگاه از آپلود (ضد Packet-Cut):** استخر مجزا برای H3 (انکورها روی ۷ پورت UDP + چرخش SNI)، H2 (فقط پورت `443`) و WG/AWG با تست واقعی آپلود و `3×` ریترای در اتصال مجدد.
-          - **پروکسی‌های پرسرعت و خروجی‌ها:** `socks5h://127.0.0.1:1080` و `http://127.0.0.1:8080`، پروکسی خودکار ویندوز (`--sysproxy`)، حالت `--tun`، و خروجی‌های `export-clash` / `export-ios` / `server-gen`.
-
-          ### اجرای سریع
-          - **ویندوز:** فایل `nyxmesh-windows-x86_64.zip` را اکسترکت کرده و اجرا کنید:
-            `.\nyxmesh.exe run --sysproxy`
-          - **لینوکس:** فایل `nyxmesh-linux-x86_64.tar.gz` را اکسترکت کرده، `./nyxmesh run` را اجرا کنید و سرویس‌ها/گیتوی‌ها را روی `socks5h://127.0.0.1:1080` یا `http://127.0.0.1:8080` ست کنید.
-
-          > Verify integrity with `SHA256SUMS.txt` included in the release assets.
+          > Verify download integrity with `SHA256SUMS.txt` attached below.
           EOF
       - name: Create GitHub Release
         env:
