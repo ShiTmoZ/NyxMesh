@@ -21,9 +21,14 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
-/// Default Cloudflare WARP MASQUE server SPKI public key (Base64).
-pub const DEFAULT_MASQUE_PEER_SPKI_B64: &str =
+/// Legacy placeholder value kept only to auto-upgrade old identity files seamlessly.
+pub const LEGACY_PLACEHOLDER_MASQUE_SPKI_B64: &str =
     "BM89N6r3P6f7c2sX7v/0d4f5M4wJ1s2k3l4m5n6o7p8q9r0s1t2u3v4w5x6y7z8A9B0C1D2E3F4=";
+
+/// Official Cloudflare WARP MASQUE server P-256 SPKI public key (Base64 DER).
+/// Matches `CN=masque.cloudflareclient.com` (`SHA-256: 61kbNqsmumF+mDcZGMELzerjdC2252VD+UvlJNzh1VU=`).
+pub const DEFAULT_MASQUE_PEER_SPKI_B64: &str =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==";
 
 /// Default Cloudflare WARP WireGuard server public key (Base64).
 pub const DEFAULT_WG_PEER_PUBLIC_B64: &str =
@@ -361,6 +366,20 @@ impl Identity {
         Ok(BASE64.encode(sec1.as_slice()))
     }
 
+    /// Return the pinned MASQUE server SPKI DER bytes (auto-upgrading legacy placeholder values).
+    pub fn pinned_masque_spki_der(&self) -> Result<Vec<u8>> {
+        let b64 = if self.peer_public_key_b64.is_empty()
+            || self.peer_public_key_b64 == LEGACY_PLACEHOLDER_MASQUE_SPKI_B64
+        {
+            DEFAULT_MASQUE_PEER_SPKI_B64
+        } else {
+            self.peer_public_key_b64.as_str()
+        };
+        BASE64
+            .decode(b64.trim().as_bytes())
+            .context("invalid base64 in peer_public_key_b64")
+    }
+
     pub fn rustls_client_auth(
         &self,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -409,8 +428,27 @@ fn save_identity_toml(path: &Path, id: &Identity) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(path, toml_text)
-        .with_context(|| format!("failed to write identity file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to create identity file {}", path.display()))?;
+        file.write_all(toml_text.as_bytes())
+            .with_context(|| format!("failed to write identity file {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, toml_text)
+            .with_context(|| format!("failed to write identity file {}", path.display()))?;
+    }
     Ok(())
 }
 

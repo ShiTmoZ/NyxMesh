@@ -76,9 +76,11 @@ impl ActiveTunnel {
 }
 
 /// Custom certificate verifier permitting arbitrary outer SNI masquerading while
-/// still validating TLS 1.2/1.3 handshake signatures and enforcing client mTLS.
+/// cryptographically enforcing Cloudflare MASQUE SPKI public-key pinning and client mTLS.
 #[derive(Debug)]
-struct EdgeSniVerifier {
+struct PinnedMasqueVerifier {
+    pinned_spki_der: Vec<u8>,
+    insecure: bool,
     schemes: Vec<SignatureScheme>,
 }
 
@@ -143,10 +145,76 @@ pub fn provider_for_profile(profile: TlsProfile) -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-impl EdgeSniVerifier {
-    fn new() -> Self {
+fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+    let &tag = data.first()?;
+    let &len_b = data.get(1)?;
+    let (hdr_len, content_len) = if len_b & 0x80 == 0 {
+        (2usize, len_b as usize)
+    } else {
+        let num_bytes = (len_b & 0x7f) as usize;
+        if num_bytes == 0 || num_bytes > 4 || data.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &data[2..2 + num_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        (2 + num_bytes, len)
+    };
+    let end = hdr_len.checked_add(content_len)?;
+    let value = data.get(hdr_len..end)?;
+    let full_tlv = &data[..end];
+    let rest = &data[end..];
+    Some((tag, full_tlv, value, rest))
+}
+
+/// Extract the full DER-encoded `SubjectPublicKeyInfo` TLV (`SEQUENCE`) from an X.509 certificate.
+pub fn extract_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
+    let (tag, _, cert_inner, _) = read_der_tlv(cert_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, _, mut cursor, _) = read_der_tlv(cert_inner)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional explicit [0] version field
+    if let Some((t, _, _, rest)) = read_der_tlv(cursor) {
+        if t == 0xA0 {
+            cursor = rest;
+        }
+    } else {
+        return None;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject
+    for _ in 0..5 {
+        let (_, _, _, rest) = read_der_tlv(cursor)?;
+        cursor = rest;
+    }
+    let (spki_tag, spki_tlv, _, _) = read_der_tlv(cursor)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    Some(spki_tlv)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+impl PinnedMasqueVerifier {
+    fn new(pinned_spki_der: Vec<u8>, insecure: bool) -> Self {
         let provider = ring_provider();
         Self {
+            pinned_spki_der,
+            insecure,
             schemes: provider
                 .signature_verification_algorithms
                 .supported_schemes(),
@@ -154,15 +222,25 @@ impl EdgeSniVerifier {
     }
 }
 
-impl ServerCertVerifier for EdgeSniVerifier {
+impl ServerCertVerifier for PinnedMasqueVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, TlsError> {
+        if self.insecure {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let spki = extract_spki_der(end_entity.as_ref())
+            .ok_or(TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        if !ct_eq(spki, &self.pinned_spki_der) {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -199,14 +277,17 @@ impl ServerCertVerifier for EdgeSniVerifier {
     }
 }
 
-/// Build rustls `ClientConfig` with MASQUE mTLS client cert, browser TLS profile, and optional ECH.
+/// Build rustls `ClientConfig` with MASQUE mTLS client cert, SPKI public-key pinning, browser TLS profile, and optional ECH.
 pub fn build_masque_tls_config(
     identity: &Identity,
     alpn: &[&[u8]],
     profile: TlsProfile,
     ech_mode: Option<EchMode>,
+    insecure: bool,
 ) -> Result<ClientConfig> {
     let (certs, key) = identity.rustls_client_auth()?;
+    let pinned_spki = identity.pinned_masque_spki_der()?;
+    let verifier = Arc::new(PinnedMasqueVerifier::new(pinned_spki, insecure));
     let provider = provider_for_profile(profile);
 
     let mut cfg = if let Some(ech) = ech_mode {
@@ -214,7 +295,7 @@ pub fn build_masque_tls_config(
             .with_ech(ech)
             .context("failed to configure ECH on MASQUE TLS client")?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(certs, key)
             .context("failed to attach P-256 MASQUE mTLS client certificate")?
     } else {
@@ -222,7 +303,7 @@ pub fn build_masque_tls_config(
             .with_safe_default_protocol_versions()
             .context("failed to select TLS protocol versions")?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(certs, key)
             .context("failed to attach P-256 MASQUE mTLS client certificate")?
     };
@@ -232,25 +313,27 @@ pub fn build_masque_tls_config(
     Ok(cfg)
 }
 
-/// Build TLS config without client certificate allowing SNI override for anti-DPI HTTP/1.1 registration.
+/// Build TLS config with full WebPKI root CA and hostname verification for anti-DPI HTTP/1.1 registration.
 pub fn build_registration_tls_config(
     profile: TlsProfile,
     ech_mode: Option<EchMode>,
 ) -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let root_arc = Arc::new(roots);
     let provider = provider_for_profile(profile);
+
     let mut cfg = if let Some(ech) = ech_mode {
         ClientConfig::builder_with_provider(provider)
             .with_ech(ech)
             .context("failed to configure ECH on registration TLS client")?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_root_certificates(root_arc)
             .with_no_client_auth()
     } else {
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .context("failed to select TLS protocol versions")?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_root_certificates(root_arc)
             .with_no_client_auth()
     };
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -542,5 +625,39 @@ mod tests {
         let mut lit = vec![0x00, 0x00];
         push_qpack_literal(&mut lit, b":status", b"200");
         assert_eq!(decode_qpack_status(&lit), Some(200));
+    }
+
+    #[test]
+    fn spki_extraction_and_pinning_accepts_match_and_rejects_mitm() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        let id1 = Identity::synthetic_for_test().expect("id1");
+        let id2 = Identity::synthetic_for_test().expect("id2");
+        let (certs1, _) = id1.rustls_client_auth().expect("auth1");
+        let (certs2, _) = id2.rustls_client_auth().expect("auth2");
+        let expected_spki = BASE64.decode(&id1.p256_public_spki_b64).expect("spki1");
+
+        let extracted1 = extract_spki_der(certs1[0].as_ref()).expect("extract spki1");
+        assert_eq!(extracted1, expected_spki.as_slice());
+
+        let verifier = PinnedMasqueVerifier::new(expected_spki, false);
+        let sni = ServerName::try_from("chatgpt.com".to_string()).unwrap();
+        assert!(verifier
+            .verify_server_cert(&certs1[0], &[], &sni, &[], UnixTime::now())
+            .is_ok());
+        assert!(verifier
+            .verify_server_cert(&certs2[0], &[], &sni, &[], UnixTime::now())
+            .is_err());
+    }
+
+    #[test]
+    fn legacy_placeholder_spki_auto_upgrades_to_real_key() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        let mut id = Identity::synthetic_for_test().expect("id");
+        id.peer_public_key_b64 = crate::identity::LEGACY_PLACEHOLDER_MASQUE_SPKI_B64.to_string();
+        let resolved = id.pinned_masque_spki_der().expect("resolve");
+        let real = BASE64
+            .decode(crate::identity::DEFAULT_MASQUE_PEER_SPKI_B64)
+            .expect("decode real spki");
+        assert_eq!(resolved, real);
     }
 }

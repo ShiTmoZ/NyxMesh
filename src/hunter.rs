@@ -365,6 +365,7 @@ async fn probe_candidate_inner(
                 args.tls_profile,
                 ech_mode,
                 identity,
+                args.insecure,
                 args.mtu,
                 connect_timeout,
             )
@@ -381,6 +382,7 @@ async fn probe_candidate_inner(
                 args.tls_profile,
                 ech_mode,
                 identity,
+                args.insecure,
                 connect_timeout,
             )
             .await
@@ -824,6 +826,7 @@ pub async fn establish_best_tunnel(
                         args.tls_profile,
                         ech_mode.clone(),
                         identity,
+                        args.insecure,
                         args.mtu,
                         Duration::from_secs(10),
                     )
@@ -852,6 +855,7 @@ pub async fn establish_best_tunnel(
                         args.tls_profile,
                         ech_mode.clone(),
                         identity,
+                        args.insecure,
                         Duration::from_secs(10),
                     )
                     .await
@@ -959,6 +963,7 @@ async fn connect_verified(
                 args.tls_profile,
                 ech_mode,
                 identity,
+                args.insecure,
                 args.mtu,
                 timeout,
             )
@@ -980,6 +985,7 @@ async fn connect_verified(
                 args.tls_profile,
                 ech_mode,
                 identity,
+                args.insecure,
                 timeout,
             )
             .await

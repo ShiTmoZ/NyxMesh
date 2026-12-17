@@ -39,6 +39,7 @@ pub async fn connect_h3(
     tls_profile: TlsProfile,
     ech_mode: Option<EchMode>,
     identity: &Identity,
+    insecure: bool,
     _mtu: u16,
     timeout: Duration,
 ) -> Result<ActiveTunnel> {
@@ -55,7 +56,7 @@ pub async fn connect_h3(
     // Send pre-handshake opener on the exact bound socket (same 5-tuple as QUIC)
     opener::send_opener(&udp_sock, target, opener_mode).await?;
 
-    let tls_cfg = build_masque_tls_config(identity, &[b"h3"], tls_profile, ech_mode)?;
+    let tls_cfg = build_masque_tls_config(identity, &[b"h3"], tls_profile, ech_mode, insecure)?;
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
         .context("failed to wrap rustls config for QUIC")?;
 

@@ -312,6 +312,10 @@ pub struct TransportArgs {
     /// Inner tunnel MTU
     #[arg(long, default_value_t = 1280)]
     pub mtu: u16,
+
+    /// Disable MASQUE server SPKI public-key pinning (NOT recommended; debugging only)
+    #[arg(long)]
+    pub insecure: bool,
 }
 
 #[derive(Debug, Clone, Args)]

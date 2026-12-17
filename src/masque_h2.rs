@@ -30,6 +30,7 @@ pub async fn connect_h2(
     tls_profile: TlsProfile,
     ech_mode: Option<EchMode>,
     identity: &Identity,
+    insecure: bool,
     timeout: Duration,
 ) -> Result<ActiveTunnel> {
     let started = Instant::now();
@@ -61,6 +62,7 @@ pub async fn connect_h2(
         &[b"h2"],
         tls_profile,
         ech_mode,
+        insecure,
     )?);
     let connector = TlsConnector::from(tls_cfg);
     let server_name = ServerName::try_from(sni.to_string())
