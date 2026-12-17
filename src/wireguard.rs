@@ -160,8 +160,8 @@ pub async fn connect_wireguard(
     let label = if use_awg { "awg" } else { "wg" }.to_string();
     debug!(target = %target, label = %label, rtt_ms, "WireGuard Noise_IK session established");
 
-    let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
-    let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(512);
+    let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(2048);
+    let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(2048);
 
     // Outbound pump + periodic keepalive + optional mid-flow noise
     let sock_out = sock.clone();

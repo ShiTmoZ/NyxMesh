@@ -27,6 +27,7 @@ pub const PRIMARY_MASQUE_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
 ];
 
 /// Extended Cloudflare Anycast MASQUE IPv4 prefixes.
+#[allow(dead_code)]
 pub const EXTENDED_MASQUE_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
     ([162, 159, 196], 1, 254),
     ([162, 159, 197], 1, 254),
@@ -124,13 +125,9 @@ pub fn parse_endpoints_str(text: &str) -> Vec<(IpAddr, Option<u16>)> {
     list
 }
 
-pub async fn discover_dns_endpoints(ip_family: IpFamily) -> Vec<IpAddr> {
-    const HOSTS: &[&str] = &[
-        "consumer-masque.cloudflareclient.com:443",
-        "engage.cloudflareclient.com:443",
-    ];
+pub async fn discover_dns_endpoints_for(hosts: &[&str], ip_family: IpFamily) -> Vec<IpAddr> {
     let mut found = HashSet::new();
-    for host in HOSTS {
+    for host in hosts {
         if let Ok(Ok(addrs)) =
             tokio::time::timeout(std::time::Duration::from_secs(4), lookup_host(*host)).await
         {
@@ -151,7 +148,207 @@ pub async fn discover_dns_endpoints(ip_family: IpFamily) -> Vec<IpAddr> {
     found.into_iter().collect()
 }
 
+pub async fn discover_dns_endpoints(ip_family: IpFamily) -> Vec<IpAddr> {
+    const HOSTS: &[&str] = &[
+        "consumer-masque.cloudflareclient.com:443",
+        "engage.cloudflareclient.com:443",
+    ];
+    discover_dns_endpoints_for(HOSTS, ip_family).await
+}
+
+pub async fn discover_masque_dns_endpoints(ip_family: IpFamily) -> Vec<IpAddr> {
+    discover_dns_endpoints_for(&["consumer-masque.cloudflareclient.com:443"], ip_family).await
+}
+
+/// Build an H3-specialized candidate pool: custom endpoints + UDP anchors × MASQUE ports × every SNI.
+pub async fn build_h3_candidate_pool(
+    ip_family: IpFamily,
+    snis: &[String],
+    endpoints_file: Option<&Path>,
+    count: usize,
+) -> Result<Vec<Candidate>> {
+    let mut raw: Vec<(SocketAddr, String, &'static str)> = Vec::new();
+    let chess_sni = snis
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case("www.chess.com"))
+        .cloned();
+    let ordered_snis_for = |is_v6: bool| -> Vec<String> {
+        let mut out = snis.to_vec();
+        if is_v6 {
+            if let Some(ref c) = chess_sni {
+                out.retain(|s| !s.eq_ignore_ascii_case(c));
+                out.insert(0, c.clone());
+            }
+        }
+        if out.is_empty() {
+            out.push("chatgpt.com".to_string());
+        }
+        out
+    };
+
+    if let Some(path) = endpoints_file {
+        let custom = load_endpoints_file(path)?;
+        for (ip, opt_port) in custom {
+            if !family_matches(ip, ip_family) {
+                continue;
+            }
+            let ports: &[u16] = match opt_port {
+                Some(ref p) => std::slice::from_ref(p),
+                None => &[443, 8443],
+            };
+            for &port in ports {
+                for sni in ordered_snis_for(ip.is_ipv6()) {
+                    raw.push((SocketAddr::new(ip, port), sni, "file-h3"));
+                }
+            }
+        }
+    }
+
+    let mut anchor_ips: Vec<(IpAddr, &'static str)> = Vec::new();
+    if matches!(ip_family, IpFamily::V4 | IpFamily::Dual) {
+        for &v4 in PRIORITY_V4_ANCHORS {
+            anchor_ips.push((IpAddr::V4(v4), "anchor-h3-v4"));
+        }
+    }
+    if matches!(ip_family, IpFamily::V6 | IpFamily::Dual) {
+        for &v6 in PRIORITY_V6_ANCHORS {
+            anchor_ips.push((IpAddr::V6(v6), "anchor-h3-v6"));
+        }
+    }
+    for ip in discover_masque_dns_endpoints(ip_family).await {
+        anchor_ips.push((ip, "dns-h3"));
+    }
+
+    // First pass: all anchors on port 443 across all requested SNIs
+    for &(ip, src) in &anchor_ips {
+        for sni in ordered_snis_for(ip.is_ipv6()) {
+            raw.push((SocketAddr::new(ip, 443), sni, src));
+        }
+    }
+    // Second pass: remaining MASQUE UDP ports across all requested SNIs
+    for &port in &MASQUE_PORTS[1..] {
+        for &(ip, src) in &anchor_ips {
+            for sni in ordered_snis_for(ip.is_ipv6()) {
+                raw.push((SocketAddr::new(ip, port), sni, src));
+            }
+        }
+    }
+
+    let mut seen: HashSet<(SocketAddr, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for (addr, sni, source) in raw {
+        if seen.insert((addr, sni.clone())) {
+            out.push(Candidate { addr, sni, source });
+        }
+    }
+    out.truncate(count.max(1));
+    Ok(out)
+}
+
+/// Build an H2-specialized candidate pool: TCP port 443 only across anchors and `162.159.198-199.0/24`.
+pub async fn build_h2_candidate_pool(
+    ip_family: IpFamily,
+    snis: &[String],
+    endpoints_file: Option<&Path>,
+    count: usize,
+) -> Result<Vec<Candidate>> {
+    let mut raw: Vec<(SocketAddr, &'static str)> = Vec::new();
+
+    if let Some(path) = endpoints_file {
+        let custom = load_endpoints_file(path)?;
+        for (ip, opt_port) in custom {
+            if !family_matches(ip, ip_family) {
+                continue;
+            }
+            raw.push((SocketAddr::new(ip, opt_port.unwrap_or(443)), "file-h2"));
+        }
+    }
+
+    for ip in discover_masque_dns_endpoints(ip_family).await {
+        raw.push((SocketAddr::new(ip, 443), "dns-h2"));
+    }
+
+    let mut rng = rand::thread_rng();
+    if matches!(ip_family, IpFamily::V4 | IpFamily::Dual) {
+        for &v4 in PRIORITY_V4_ANCHORS {
+            raw.push((SocketAddr::new(IpAddr::V4(v4), 443), "anchor-h2-v4"));
+        }
+        let sample_target = count.max(36);
+        for _ in 0..sample_target {
+            let &(prefix, start, end) = PRIMARY_MASQUE_V4_PREFIXES.choose(&mut rng).unwrap();
+            let host = rng.gen_range(start..=end);
+            let ip = IpAddr::V4(Ipv4Addr::new(prefix[0], prefix[1], prefix[2], host));
+            raw.push((SocketAddr::new(ip, 443), "cidr-h2-v4"));
+        }
+    }
+
+    if matches!(ip_family, IpFamily::V6 | IpFamily::Dual) {
+        for &v6 in PRIORITY_V6_ANCHORS {
+            raw.push((SocketAddr::new(IpAddr::V6(v6), 443), "anchor-h2-v6"));
+        }
+        let sample_target = (count / 2).max(16);
+        for i in 0..sample_target {
+            let net_word = MASQUE_V6_BASES[i % MASQUE_V6_BASES.len()];
+            let ip = IpAddr::V6(Ipv6Addr::new(
+                0x2606,
+                0x4700,
+                net_word,
+                rng.gen(),
+                rng.gen(),
+                rng.gen(),
+                rng.gen(),
+                rng.gen_range(1..=0xfffe),
+            ));
+            raw.push((SocketAddr::new(ip, 443), "cidr-h2-v6"));
+        }
+    }
+
+    let mut seen_addrs = HashSet::new();
+    let mut deduped = Vec::new();
+    for item in raw {
+        if seen_addrs.insert(item.0) {
+            deduped.push(item);
+        }
+    }
+
+    let chess_sni = snis
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case("www.chess.com"))
+        .cloned();
+    let mut candidates = Vec::new();
+    for (idx, (addr, source)) in deduped.into_iter().enumerate() {
+        let primary_sni = if addr.is_ipv6() {
+            chess_sni
+                .clone()
+                .unwrap_or_else(|| snis[idx % snis.len()].clone())
+        } else {
+            snis[idx % snis.len()].clone()
+        };
+        candidates.push(Candidate {
+            addr,
+            sni: primary_sni.clone(),
+            source,
+        });
+        if snis.len() > 1 && source != "cidr-h2-v4" && source != "cidr-h2-v6" {
+            let alt_sni = snis[(idx + 1) % snis.len()].clone();
+            if alt_sni != primary_sni {
+                candidates.push(Candidate {
+                    addr,
+                    sni: alt_sni,
+                    source,
+                });
+            }
+        }
+    }
+
+    let split_at = candidates.len().min(12);
+    candidates[split_at..].shuffle(&mut rng);
+    candidates.truncate(count.max(1));
+    Ok(candidates)
+}
+
 /// Build a randomized, deduplicated MASQUE candidate pool combining custom endpoints, DNS, anchors, and CIDRs.
+#[allow(dead_code)]
 pub async fn build_candidate_pool(
     ip_family: IpFamily,
     snis: &[String],
@@ -355,6 +552,7 @@ pub async fn build_wg_candidate_pool(
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn pick_weighted_port<R: Rng>(rng: &mut R) -> u16 {
     let roll: u8 = rng.gen_range(0..100);
     if roll < 60 {
@@ -436,5 +634,29 @@ mod tests {
             .expect("wg pool");
         assert!(!wg_pool.is_empty());
         assert!(wg_pool.iter().all(|c| c.addr.is_ipv4()));
+    }
+
+    #[tokio::test]
+    async fn h3_pool_covers_anchors_ports_and_snis() {
+        let snis = parse_sni_list("chatgpt.com,www.chess.com,grok.com");
+        let pool = build_h3_candidate_pool(IpFamily::V4, &snis, None, 32)
+            .await
+            .expect("h3 pool");
+        assert!(!pool.is_empty());
+        assert!(pool.len() <= 32);
+        assert!(pool.iter().any(|c| c.addr == "162.159.198.2:443".parse::<SocketAddr>().unwrap() && c.sni == "chatgpt.com"));
+        assert!(pool.iter().any(|c| c.addr == "162.159.198.2:443".parse::<SocketAddr>().unwrap() && c.sni == "grok.com"));
+        assert!(pool.iter().any(|c| c.addr.port() == 8443));
+    }
+
+    #[tokio::test]
+    async fn h2_pool_uses_tcp_443_only() {
+        let snis = parse_sni_list("chatgpt.com,grok.com");
+        let pool = build_h2_candidate_pool(IpFamily::V4, &snis, None, 24)
+            .await
+            .expect("h2 pool");
+        assert!(!pool.is_empty());
+        assert!(pool.len() <= 24);
+        assert!(pool.iter().all(|c| c.addr.port() == 443));
     }
 }

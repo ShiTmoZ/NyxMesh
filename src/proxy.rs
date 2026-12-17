@@ -156,7 +156,7 @@ async fn handle_socks5(mut client: TcpStream, stack: SharedStack) -> Result<()> 
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     debug!(host = %host, port, remote = %remote, "SOCKS5 tunnel opened");
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 64 * 1024, 64 * 1024).await;
     Ok(())
 }
 
@@ -199,7 +199,7 @@ async fn handle_http_proxy(client: TcpStream, stack: SharedStack) -> Result<()> 
         raw_client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        let _ = tokio::io::copy_bidirectional(&mut raw_client, &mut upstream).await;
+        let _ = tokio::io::copy_bidirectional_with_sizes(&mut raw_client, &mut upstream, 64 * 1024, 64 * 1024).await;
         return Ok(());
     }
 
@@ -225,7 +225,7 @@ async fn handle_http_proxy(client: TcpStream, stack: SharedStack) -> Result<()> 
     upstream.write_all(forward.as_bytes()).await?;
 
     let mut raw_client = reader.into_inner();
-    let _ = tokio::io::copy_bidirectional(&mut raw_client, &mut upstream).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut raw_client, &mut upstream, 64 * 1024, 64 * 1024).await;
     Ok(())
 }
 

@@ -173,8 +173,8 @@ where
     debug!(target = %target, sni, mode_tag, rtt_ms, "MASQUE HTTP/2 CONNECT-IP 200 OK");
 
     let mut recv_body = response.into_body();
-    let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
-    let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(512);
+    let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(2048);
+    let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(2048);
 
     let out_task = tokio::spawn(async move {
         let _keep_client = client;

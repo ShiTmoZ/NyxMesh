@@ -39,7 +39,7 @@ pub async fn connect_h3(
     tls_profile: TlsProfile,
     ech_mode: Option<EchMode>,
     identity: &Identity,
-    mtu: u16,
+    _mtu: u16,
     timeout: Duration,
 ) -> Result<ActiveTunnel> {
     let started = Instant::now();
@@ -61,19 +61,17 @@ pub async fn connect_h3(
 
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(1024 * 1024));
-    transport.datagram_send_buffer_size(1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
     transport.max_idle_timeout(Some(
         Duration::from_secs(30)
             .try_into()
             .expect("valid idle timeout"),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.initial_mtu(1200);
     if quic_split_initial {
-        transport.initial_mtu(1200);
         transport.mtu_discovery_config(None);
-    } else {
-        transport.initial_mtu(mtu.max(1200));
     }
     client_cfg.transport_config(Arc::new(transport));
 
@@ -158,8 +156,12 @@ pub async fn connect_h3(
         "MASQUE HTTP/3 CONNECT-IP 200 OK"
     );
 
-    let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
-    let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(512);
+    let eff_inner_mtu = conn
+        .max_datagram_size()
+        .map(|m| m.saturating_sub(4).clamp(1100, 1400) as u16);
+
+    let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(2048);
+    let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(2048);
 
     let conn_out = conn.clone();
     let out_task = tokio::spawn(async move {
@@ -171,9 +173,16 @@ pub async fn connect_h3(
             let mut dgram = Vec::with_capacity(prefix.len() + pkt.len());
             dgram.extend_from_slice(&prefix);
             dgram.extend_from_slice(&pkt);
-            if let Err(e) = conn_out.send_datagram(Bytes::from(dgram)) {
-                trace!(error = %e, "H3 send_datagram stopped");
-                break;
+            match conn_out.send_datagram(Bytes::from(dgram)) {
+                Ok(()) => {}
+                Err(quinn::SendDatagramError::TooLarge) => {
+                    trace!("H3 datagram exceeded max_datagram_size; skipping packet");
+                    continue;
+                }
+                Err(e) => {
+                    trace!(error = %e, "H3 send_datagram stopped");
+                    break;
+                }
             }
         }
     });
@@ -230,7 +239,8 @@ pub async fn connect_h3(
         sni.to_string(),
         rtt_ms,
         vec![out_task, in_task, keepalive_task],
-    ))
+    )
+    .with_max_inner_mtu(eff_inner_mtu))
 }
 
 fn build_h3_control_settings() -> Vec<u8> {

@@ -5,7 +5,10 @@ use crate::identity::Identity;
 use crate::masque_h2::connect_h2;
 use crate::masque_h3::connect_h3;
 use crate::netstack::TunnelStack;
-use crate::pool::{build_candidate_pool, build_wg_candidate_pool, parse_sni_list, Candidate};
+use crate::pool::{
+    build_h2_candidate_pool, build_h3_candidate_pool, build_wg_candidate_pool, parse_sni_list,
+    Candidate,
+};
 use crate::speedtest::{fetch_trace, run_upload_test};
 use crate::tls::ActiveTunnel;
 use crate::wireguard::{connect_wireguard, AwgConfig};
@@ -109,19 +112,45 @@ pub async fn hunt_gateways(
     )
     .await?;
 
-    let masque_pool = build_candidate_pool(
-        args.ip,
-        &snis,
-        args.endpoints_file.as_deref(),
-        args.hunt_candidates,
-    )
-    .await?;
-    let wg_pool = build_wg_candidate_pool(
-        args.ip,
-        args.endpoints_file.as_deref(),
-        args.hunt_candidates,
-    )
-    .await?;
+    let need_h3 = matches!(args.transport, TransportMode::H3 | TransportMode::Auto);
+    let need_h2 = matches!(args.transport, TransportMode::H2 | TransportMode::Auto);
+    let need_wg = matches!(
+        args.transport,
+        TransportMode::Wg | TransportMode::Awg | TransportMode::Auto
+    );
+
+    let h3_pool = if need_h3 {
+        build_h3_candidate_pool(
+            args.ip,
+            &snis,
+            args.endpoints_file.as_deref(),
+            args.hunt_candidates,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let h2_pool = if need_h2 {
+        build_h2_candidate_pool(
+            args.ip,
+            &snis,
+            args.endpoints_file.as_deref(),
+            args.hunt_candidates,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let wg_pool = if need_wg {
+        build_wg_candidate_pool(
+            args.ip,
+            args.endpoints_file.as_deref(),
+            args.hunt_candidates,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
 
     let passes: Vec<HuntPass> = match args.transport {
         TransportMode::H3 => vec![HuntPass {
@@ -219,10 +248,11 @@ pub async fn hunt_gateways(
 
     let mut all_verified: Vec<VerifiedGateway> = Vec::new();
     for pass in passes {
-        let pool = if pass.proto == "wg" || pass.proto == "awg" {
-            &wg_pool
-        } else {
-            &masque_pool
+        let pool = match pass.proto {
+            "h3" => &h3_pool,
+            "h2" => &h2_pool,
+            "wg" | "awg" => &wg_pool,
+            _ => &h3_pool,
         };
 
         info!(
@@ -310,7 +340,7 @@ async fn probe_single_candidate(
     ech_mode: Option<EchMode>,
     identity: &Identity,
 ) -> Option<VerifiedGateway> {
-    let connect_timeout = Duration::from_secs(7);
+    let connect_timeout = Duration::from_secs(8);
     let awg = awg_from_args(args);
 
     let tunnel = match pass.proto {
@@ -376,7 +406,7 @@ async fn probe_single_candidate(
         }
     };
 
-    let trace = match fetch_trace(&stack.handle, Duration::from_secs(7)).await {
+    let trace = match fetch_trace(&stack.handle, Duration::from_secs(9)).await {
         Ok(t) => t,
         Err(e) => {
             debug!(addr = %cand.addr, sni = %cand.sni, error = %e, "candidate trace failed");
@@ -634,17 +664,32 @@ pub async fn establish_best_tunnel(
 
     let hunted = hunt_gateways(args, identity).await?;
     for gw in hunted {
-        if let Ok(t) = connect_verified(
-            &gw,
-            args,
-            base_frag,
-            ech_mode.clone(),
-            &awg,
-            identity,
-        )
-        .await
-        {
-            return Ok((t, gw));
+        for attempt in 1..=3u8 {
+            match connect_verified(
+                &gw,
+                args,
+                base_frag,
+                ech_mode.clone(),
+                &awg,
+                identity,
+            )
+            .await
+            {
+                Ok(t) => return Ok((t, gw)),
+                Err(e) => {
+                    warn!(
+                        gateway = %gw.gateway,
+                        transport = %gw.transport,
+                        sni = %gw.sni,
+                        attempt,
+                        error = %e,
+                        "Reconnect to verified gateway failed"
+                    );
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                }
+            }
         }
     }
 
@@ -661,19 +706,27 @@ async fn connect_verified(
     awg: &AwgConfig,
     identity: &Identity,
 ) -> Result<ActiveTunnel> {
+    let parsed_opener = match gw.opener.as_str() {
+        "stun" => OpenerKind::Stun,
+        "quic-v2" => OpenerKind::QuicV2,
+        "auto" => OpenerKind::Auto,
+        "noise" => OpenerKind::Noise,
+        "off" => OpenerKind::Off,
+        _ => args.opener,
+    };
     match gw.transport.as_str() {
         "h3" => {
             connect_h3(
                 gw.gateway,
                 &gw.sni,
-                args.opener,
+                parsed_opener,
                 args.noize,
                 args.quic_split_initial,
                 args.tls_profile,
                 ech_mode,
                 identity,
                 args.mtu,
-                Duration::from_secs(8),
+                Duration::from_secs(10),
             )
             .await
         }
@@ -693,7 +746,7 @@ async fn connect_verified(
                 args.tls_profile,
                 ech_mode,
                 identity,
-                Duration::from_secs(8),
+                Duration::from_secs(10),
             )
             .await
         }
@@ -705,7 +758,7 @@ async fn connect_verified(
                 awg,
                 args.noize,
                 gw.transport == "awg",
-                Duration::from_secs(8),
+                Duration::from_secs(10),
             )
             .await
         }

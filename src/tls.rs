@@ -20,6 +20,7 @@ pub struct ActiveTunnel {
     pub gateway: std::net::SocketAddr,
     pub sni: String,
     pub rtt_ms: u64,
+    pub max_inner_mtu: Option<u16>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -40,8 +41,14 @@ impl ActiveTunnel {
             gateway,
             sni,
             rtt_ms,
+            max_inner_mtu: None,
             tasks,
         }
+    }
+
+    pub fn with_max_inner_mtu(mut self, mtu: Option<u16>) -> Self {
+        self.max_inner_mtu = mtu;
+        self
     }
 
     #[allow(clippy::type_complexity)]

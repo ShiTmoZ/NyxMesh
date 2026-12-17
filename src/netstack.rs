@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
-use tracing::{debug, trace};
+use tracing::debug;
 
-const TCP_SOCK_BUF_BYTES: usize = 256 * 1024;
-const STREAM_HIGH_WATER: usize = 512 * 1024;
+const TCP_SOCK_BUF_BYTES: usize = 1024 * 1024;
+const STREAM_HIGH_WATER: usize = 1024 * 1024;
 
 /// Handle to the userspace IP stack running over an active MASQUE tunnel.
 #[derive(Clone)]
@@ -42,6 +42,8 @@ impl TunnelStack {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let stack_notify = Arc::new(Notify::new());
         let (exit_tx, exit_rx) = oneshot::channel();
+        let tunnel_max_mtu = tunnel.max_inner_mtu;
+        let eff_mtu = tunnel_max_mtu.map_or(mtu, |m| mtu.min(m)).max(1100);
 
         let (
             tx_to_tunnel,
@@ -75,7 +77,7 @@ impl TunnelStack {
             run_reactor(
                 local_v4,
                 local_v6,
-                mtu,
+                eff_mtu,
                 tx_to_tunnel,
                 rx_from_tunnel,
                 cmd_rx,
@@ -362,7 +364,7 @@ async fn run_reactor(
     let mut device = ChannelIpDevice {
         rx_queue: VecDeque::with_capacity(256),
         tx_queue: VecDeque::with_capacity(256),
-        mtu: mtu.max(1200) as usize,
+        mtu: mtu.max(1100) as usize,
     };
 
     let mut cfg = Config::new(HardwareAddress::Ip);
@@ -618,17 +620,27 @@ async fn run_reactor(
 
         // 6. Flush outbound packets -> MASQUE tunnel
         while let Some(pkt) = device.tx_queue.pop_front() {
-            if tx_to_tunnel.try_send(pkt).is_err() {
-                trace!("tunnel outbound channel full or closed");
-                break;
+            match tx_to_tunnel.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                    device.tx_queue.push_front(pkt);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    debug!("tunnel outbound channel closed");
+                    break;
+                }
             }
         }
 
         // 7. Compute next wakeup deadline
-        let poll_wait = iface
+        let mut poll_wait = iface
             .poll_delay(now2, &sockets)
             .map(|d| Duration::from_micros(d.total_micros()).min(Duration::from_millis(50)))
             .unwrap_or(Duration::from_millis(50));
+        if !device.tx_queue.is_empty() {
+            poll_wait = poll_wait.min(Duration::from_millis(2));
+        }
 
         tokio::select! {
             _ = &mut exit_rx => {
