@@ -1,4 +1,6 @@
 mod cli;
+mod desync;
+mod ech;
 mod exporter;
 mod fragment;
 mod hunter;
@@ -9,16 +11,19 @@ mod netstack;
 mod opener;
 mod pool;
 mod proxy;
+mod quic_socket;
 mod speedtest;
 mod sysproxy;
 mod tls;
+mod tun;
+mod wireguard;
 
 use anyhow::Result;
 use clap::Parser;
-use cli::{Cli, Commands};
-use exporter::export_clash_yaml;
+use cli::{Cli, Commands, TransportArgs};
+use exporter::{export_clash_yaml, generate_server_bundle, render_ios_export};
 use hunter::{establish_best_tunnel, format_scoreboard, hunt_gateways, GatewayCache};
-use identity::Identity;
+use identity::{Identity, RegOverrides};
 use netstack::TunnelStack;
 use proxy::{serve_proxies, SharedStack};
 use speedtest::{fetch_trace, fetch_trace_via_socks5, run_upload_test, run_upload_test_via_socks5};
@@ -28,6 +33,15 @@ use sysproxy::SystemProxyGuard;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+fn reg_overrides_from_common(common: &TransportArgs) -> RegOverrides {
+    RegOverrides {
+        api_host: common.api_host.clone(),
+        api_sni: common.api_sni.clone(),
+        api_address: common.api_address.clone(),
+        reg_proxy: common.reg_proxy.clone(),
+    }
+}
 
 #[tokio::main]
 #[allow(deprecated)]
@@ -45,26 +59,31 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Register(args) => {
-            let id =
-                Identity::load_or_register(&args.identity, args.force, args.reg_proxy.as_deref())
-                    .await?;
+            let id = if let Some(src) = args.import_identity.as_deref() {
+                Identity::import_from_file(src, &args.identity)?
+            } else {
+                let ov = RegOverrides {
+                    api_host: args.api_host,
+                    api_sni: args.api_sni,
+                    api_address: args.api_address,
+                    reg_proxy: args.reg_proxy,
+                };
+                Identity::load_or_register(&args.identity, args.force, &ov).await?
+            };
             println!("Device ID   : {}", id.device_id);
             println!("Client IPv4 : {}", id.ipv4);
             println!("Client IPv6 : {}", id.ipv6);
             println!("Saved TOML  : {}", args.identity.display());
         }
         Commands::Hunt(args) => {
-            let id = Identity::load_or_register(
-                &args.common.identity,
-                false,
-                args.common.reg_proxy.as_deref(),
-            )
-            .await?;
+            let ov = reg_overrides_from_common(&args.common);
+            let id = Identity::load_or_register(&args.common.identity, false, &ov).await?;
             let results = hunt_gateways(&args.common, &id).await?;
             println!("{}", format_scoreboard(&results));
         }
         Commands::ExportClash(args) => {
-            let id = Identity::load_or_register(&args.identity, false, None).await?;
+            let id =
+                Identity::load_or_register(&args.identity, false, &RegOverrides::default()).await?;
             let cache = GatewayCache::load(&args.cache).unwrap_or_default();
             export_clash_yaml(&id, &cache.gateways, &args.output)?;
             println!(
@@ -72,6 +91,30 @@ async fn main() -> Result<()> {
                 cache.gateways.len(),
                 args.output.display()
             );
+        }
+        Commands::ExportIos(args) => {
+            let id =
+                Identity::load_or_register(&args.identity, false, &RegOverrides::default()).await?;
+            let cache = GatewayCache::load(&args.cache).unwrap_or_default();
+            let rendered = render_ios_export(&args, &id, &cache.gateways)?;
+            if let Some(out) = args.output.as_deref() {
+                if let Some(p) = out.parent() {
+                    if !p.as_os_str().is_empty() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                }
+                std::fs::write(out, &rendered)?;
+                println!("[+] Exported iOS config to {}", out.display());
+            } else {
+                println!("{}", rendered);
+            }
+        }
+        Commands::ServerGen(args) => {
+            let files = generate_server_bundle(&args)?;
+            println!("[+] Generated standalone VPS + iOS config bundle:");
+            for f in files {
+                println!("    - {}", f.display());
+            }
         }
         Commands::Speedtest(args) => {
             let bytes = args.size_mb.max(1) * 1024 * 1024;
@@ -93,12 +136,8 @@ async fn main() -> Result<()> {
                     rep.mbps
                 );
             } else {
-                let id = Identity::load_or_register(
-                    &args.common.identity,
-                    false,
-                    args.common.reg_proxy.as_deref(),
-                )
-                .await?;
+                let ov = reg_overrides_from_common(&args.common);
+                let id = Identity::load_or_register(&args.common.identity, false, &ov).await?;
                 let (tunnel, meta) = establish_best_tunnel(&args.common, &id).await?;
                 let stack = TunnelStack::start(tunnel, &id, args.common.mtu)?;
                 println!(
@@ -132,12 +171,8 @@ async fn main() -> Result<()> {
 }
 
 async fn run_engine(args: cli::RunArgs) -> Result<()> {
-    let identity = Identity::load_or_register(
-        &args.common.identity,
-        false,
-        args.common.reg_proxy.as_deref(),
-    )
-    .await?;
+    let ov = reg_overrides_from_common(&args.common);
+    let identity = Identity::load_or_register(&args.common.identity, false, &ov).await?;
     let (tunnel, meta) = establish_best_tunnel(&args.common, &identity).await?;
 
     info!(
@@ -147,8 +182,18 @@ async fn run_engine(args: cli::RunArgs) -> Result<()> {
         fragment = meta.fragmented,
         sni = %meta.sni,
         rtt_ms = meta.rtt_ms,
-        "MASQUE tunnel active"
+        "Tunnel active"
     );
+
+    if args.tun {
+        return tun::run_tun_mode(
+            tunnel,
+            &identity,
+            args.wintun_dll.as_deref(),
+            meta.gateway,
+        )
+        .await;
+    }
 
     let stack = TunnelStack::start(tunnel, &identity, args.common.mtu)?;
     if let Ok(trace) = fetch_trace(&stack.handle, Duration::from_secs(8)).await {
@@ -179,7 +224,6 @@ async fn run_engine(args: cli::RunArgs) -> Result<()> {
         }
     });
 
-    // Periodic tunnel watchdog with automatic failover re-hunt
     let wd_args = args.common.clone();
     let wd_id = identity.clone();
     let wd_shared = shared_stack.clone();
@@ -201,14 +245,15 @@ async fn run_engine(args: cli::RunArgs) -> Result<()> {
                         "Tunnel health check failed"
                     );
                     if consecutive_failures >= 2 {
-                        warn!("Triggering automatic MASQUE gateway failover...");
+                        warn!("Triggering automatic gateway failover...");
                         match establish_best_tunnel(&wd_args, &wd_id).await {
                             Ok((new_tunnel, new_meta)) => {
                                 match TunnelStack::start(new_tunnel, &wd_id, wd_args.mtu) {
                                     Ok(new_stack) => {
                                         let new_handle = new_stack.handle.clone();
                                         *wd_shared.write().await = new_handle;
-                                        if let Some(old) = wd_holder.lock().await.replace(new_stack) {
+                                        if let Some(old) = wd_holder.lock().await.replace(new_stack)
+                                        {
                                             old.shutdown();
                                         }
                                         consecutive_failures = 0;

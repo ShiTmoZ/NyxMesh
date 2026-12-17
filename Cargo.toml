@@ -1,9 +1,9 @@
 [package]
 name = "nyxmesh"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
-description = "Adaptive MASQUE (HTTP/3 & HTTP/2) tunneling engine with upload-aware gateway hunting and DPI evasion"
+description = "Adaptive MASQUE (HTTP/3 & HTTP/2) & WireGuard/AmneziaWG tunneling engine with upload-aware gateway hunting, native ECH, and DPI evasion"
 repository = "https://github.com/ShiTmoZ/NyxMesh"
 readme = "README.md"
 
@@ -21,6 +21,12 @@ smoltcp = { version = "0.12", default-features = false, features = ["std", "medi
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 rcgen = { version = "0.13", features = ["crypto", "ring"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+ring = "0.17"
+socket2 = "0.5"
 base64 = "0.22"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -37,6 +43,7 @@ futures-util = "0.3"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 windows-sys = { version = "0.59", features = ["Win32_Networking_WinInet"] }
+libloading = "0.8"
 
 [profile.release]
 opt-level = 3

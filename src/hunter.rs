@@ -1,13 +1,17 @@
-use crate::cli::{OpenerKind, TransportArgs, TransportMode};
+use crate::cli::{DesyncMode, NoiseProfile, OpenerKind, TransportArgs, TransportMode};
+use crate::ech::resolve_ech_mode;
 use crate::fragment::FragmentConfig;
 use crate::identity::Identity;
 use crate::masque_h2::connect_h2;
 use crate::masque_h3::connect_h3;
 use crate::netstack::TunnelStack;
-use crate::pool::{build_candidate_pool, parse_sni_list, Candidate};
+use crate::pool::{build_candidate_pool, build_wg_candidate_pool, parse_sni_list, Candidate};
 use crate::speedtest::{fetch_trace, run_upload_test};
+use crate::tls::ActiveTunnel;
+use crate::wireguard::{connect_wireguard, AwgConfig};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use rustls::client::EchMode;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -61,60 +65,189 @@ impl GatewayCache {
     }
 }
 
+#[derive(Debug, Clone)]
+struct HuntPass {
+    proto: &'static str,
+    opener: OpenerKind,
+    noise: NoiseProfile,
+    split_initial: bool,
+    frag: Option<FragmentConfig>,
+    desync: DesyncMode,
+    use_awg: bool,
+}
+
+fn awg_from_args(args: &TransportArgs) -> AwgConfig {
+    AwgConfig {
+        jc: args.awg_jc,
+        jmin: args.awg_jmin,
+        jmax: args.awg_jmax,
+        s1: args.awg_s1,
+        s2: args.awg_s2,
+        h1: args.awg_h1,
+        h2: args.awg_h2,
+        h3: args.awg_h3,
+        h4: args.awg_h4,
+    }
+}
+
 /// Hunt across candidate pools using real end-to-end trace and upload verification.
 pub async fn hunt_gateways(
     args: &TransportArgs,
     identity: &Identity,
 ) -> Result<Vec<VerifiedGateway>> {
     let snis = parse_sni_list(&args.sni);
-    let frag_cfg = FragmentConfig::from_ranges(&args.fragment_size, &args.fragment_delay)?;
+    let base_frag = FragmentConfig::from_ranges(
+        &args.fragment_size,
+        &args.fragment_delay,
+        args.tls_record_split,
+    )?;
+    let ech_mode = resolve_ech_mode(
+        args.ech.as_deref(),
+        &args.ech_domain,
+        &args.ech_dns,
+        args.ech_grease,
+    )
+    .await?;
 
-    let pool = build_candidate_pool(
+    let masque_pool = build_candidate_pool(
         args.ip,
         &snis,
         args.endpoints_file.as_deref(),
         args.hunt_candidates,
     )
     .await?;
+    let wg_pool = build_wg_candidate_pool(
+        args.ip,
+        args.endpoints_file.as_deref(),
+        args.hunt_candidates,
+    )
+    .await?;
 
-    let passes: Vec<(&'static str, bool)> = match args.transport {
-        TransportMode::H3 => vec![("h3", false)],
-        TransportMode::H2 => vec![("h2", args.fragment)],
-        TransportMode::Auto => vec![("h3", false), ("h2", true)],
+    let passes: Vec<HuntPass> = match args.transport {
+        TransportMode::H3 => vec![HuntPass {
+            proto: "h3",
+            opener: args.opener,
+            noise: args.noize,
+            split_initial: args.quic_split_initial,
+            frag: None,
+            desync: DesyncMode::Off,
+            use_awg: false,
+        }],
+        TransportMode::H2 => vec![HuntPass {
+            proto: "h2",
+            opener: OpenerKind::Off,
+            noise: NoiseProfile::Off,
+            split_initial: false,
+            frag: if args.fragment || args.tls_record_split {
+                Some(base_frag)
+            } else {
+                None
+            },
+            desync: args.desync,
+            use_awg: false,
+        }],
+        TransportMode::Wg => vec![HuntPass {
+            proto: "wg",
+            opener: OpenerKind::Off,
+            noise: args.noize,
+            split_initial: false,
+            frag: None,
+            desync: DesyncMode::Off,
+            use_awg: false,
+        }],
+        TransportMode::Awg => vec![HuntPass {
+            proto: "awg",
+            opener: OpenerKind::Off,
+            noise: args.noize,
+            split_initial: false,
+            frag: None,
+            desync: DesyncMode::Off,
+            use_awg: true,
+        }],
+        TransportMode::Auto => {
+            let mut rec_frag = base_frag;
+            rec_frag.record_split = true;
+            vec![
+                HuntPass {
+                    proto: "h3",
+                    opener: args.opener,
+                    noise: args.noize,
+                    split_initial: args.quic_split_initial,
+                    frag: None,
+                    desync: DesyncMode::Off,
+                    use_awg: false,
+                },
+                HuntPass {
+                    proto: "h3",
+                    opener: OpenerKind::QuicV2,
+                    noise: NoiseProfile::Gfw,
+                    split_initial: true,
+                    frag: None,
+                    desync: DesyncMode::Off,
+                    use_awg: false,
+                },
+                HuntPass {
+                    proto: "h2",
+                    opener: OpenerKind::Off,
+                    noise: NoiseProfile::Off,
+                    split_initial: false,
+                    frag: Some(rec_frag),
+                    desync: DesyncMode::Off,
+                    use_awg: false,
+                },
+                HuntPass {
+                    proto: "h2",
+                    opener: OpenerKind::Off,
+                    noise: NoiseProfile::Off,
+                    split_initial: false,
+                    frag: Some(rec_frag),
+                    desync: DesyncMode::FakeTtl,
+                    use_awg: false,
+                },
+                HuntPass {
+                    proto: "awg",
+                    opener: OpenerKind::Off,
+                    noise: NoiseProfile::Gfw,
+                    split_initial: false,
+                    frag: None,
+                    desync: DesyncMode::Off,
+                    use_awg: true,
+                },
+            ]
+        }
     };
 
     let mut all_verified: Vec<VerifiedGateway> = Vec::new();
-    for (transport_mode, use_frag) in passes {
+    for pass in passes {
+        let pool = if pass.proto == "wg" || pass.proto == "awg" {
+            &wg_pool
+        } else {
+            &masque_pool
+        };
+
         info!(
-            transport = transport_mode,
-            opener = %args.opener,
-            fragment = use_frag,
+            transport = pass.proto,
+            opener = %pass.opener,
+            fragment = pass.frag.is_some(),
+            desync = ?pass.desync,
             candidates = pool.len(),
             verify_kb = args.hunt_verify_kb,
-            "Starting upload-aware MASQUE gateway hunt..."
+            "Starting upload-aware gateway hunt..."
         );
 
-        let results = run_probe_pass(
-            &pool,
-            transport_mode,
-            args.opener,
-            if use_frag { Some(frag_cfg) } else { None },
-            identity,
-            args.mtu,
-            args.hunt_verify_kb,
-            args.concurrency.max(1),
-        )
-        .await;
-
+        let results =
+            run_probe_pass(pool, &pass, args, ech_mode.clone(), identity).await;
         let upload_clean_count = results.iter().filter(|g| g.upload_passed).count();
         all_verified.extend(results);
 
-        // In auto mode, stop early if H3 already produced upload-clean gateways
         if args.transport == TransportMode::Auto && upload_clean_count > 0 {
             break;
         }
         if args.transport == TransportMode::Auto && upload_clean_count == 0 {
-            warn!("No upload-clean gateways found on H3; falling back to H2 + ClientHello fragmentation");
+            warn!(
+                proto = pass.proto,
+                "No upload-clean gateways found in this pass; cascading to next evasion tier..."
+            );
         }
     }
 
@@ -127,35 +260,37 @@ pub async fn hunt_gateways(
         if let Err(e) = cache.save(&args.cache) {
             warn!(error = %e, "Failed to write gateway cache");
         } else {
-            info!("Saved {} verified gateways to {}", all_verified.len(), args.cache.display());
+            info!(
+                "Saved {} verified gateways to {}",
+                all_verified.len(),
+                args.cache.display()
+            );
         }
     }
 
     Ok(all_verified)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_probe_pass(
     pool: &[Candidate],
-    transport_mode: &str,
-    opener: OpenerKind,
-    frag_cfg: Option<FragmentConfig>,
+    pass: &HuntPass,
+    args: &TransportArgs,
+    ech_mode: Option<EchMode>,
     identity: &Identity,
-    mtu: u16,
-    verify_kb: usize,
-    concurrency: usize,
 ) -> Vec<VerifiedGateway> {
-    let sem = Arc::new(Semaphore::new(concurrency));
+    let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
     let mut handles = Vec::with_capacity(pool.len());
 
     for cand in pool.iter().cloned() {
         let permit_sem = sem.clone();
         let id_clone = identity.clone();
-        let mode = transport_mode.to_string();
+        let pass_clone = pass.clone();
+        let args_clone = args.clone();
+        let ech_clone = ech_mode.clone();
 
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok()?;
-            probe_single_candidate(cand, &mode, opener, frag_cfg, &id_clone, mtu, verify_kb).await
+            probe_single_candidate(cand, &pass_clone, &args_clone, ech_clone, &id_clone).await
         }));
     }
 
@@ -170,30 +305,70 @@ async fn run_probe_pass(
 
 async fn probe_single_candidate(
     cand: Candidate,
-    transport_mode: &str,
-    opener: OpenerKind,
-    frag_cfg: Option<FragmentConfig>,
+    pass: &HuntPass,
+    args: &TransportArgs,
+    ech_mode: Option<EchMode>,
     identity: &Identity,
-    mtu: u16,
-    verify_kb: usize,
 ) -> Option<VerifiedGateway> {
     let connect_timeout = Duration::from_secs(7);
-    let tunnel = match transport_mode {
-        "h3" => connect_h3(cand.addr, &cand.sni, opener, identity, mtu, connect_timeout).await,
-        "h2" => connect_h2(cand.addr, &cand.sni, frag_cfg, identity, connect_timeout).await,
+    let awg = awg_from_args(args);
+
+    let tunnel = match pass.proto {
+        "h3" => {
+            connect_h3(
+                cand.addr,
+                &cand.sni,
+                pass.opener,
+                pass.noise,
+                pass.split_initial,
+                args.tls_profile,
+                ech_mode,
+                identity,
+                args.mtu,
+                connect_timeout,
+            )
+            .await
+        }
+        "h2" => {
+            connect_h2(
+                cand.addr,
+                &cand.sni,
+                pass.frag,
+                pass.desync,
+                args.fake_ttl,
+                &args.fake_sni,
+                args.tls_profile,
+                ech_mode,
+                identity,
+                connect_timeout,
+            )
+            .await
+        }
+        "wg" | "awg" => {
+            connect_wireguard(
+                cand.addr,
+                identity,
+                args.wg_peer_key.as_deref(),
+                &awg,
+                pass.noise,
+                pass.use_awg,
+                connect_timeout,
+            )
+            .await
+        }
         _ => return None,
     };
 
     let tunnel = match tunnel {
         Ok(t) => t,
         Err(e) => {
-            debug!(addr = %cand.addr, sni = %cand.sni, error = %e, "candidate handshake failed");
+            debug!(addr = %cand.addr, sni = %cand.sni, proto = pass.proto, error = %e, "candidate handshake failed");
             return None;
         }
     };
 
     let rtt_ms = tunnel.rtt_ms;
-    let stack = match TunnelStack::start(tunnel, identity, mtu) {
+    let stack = match TunnelStack::start(tunnel, identity, args.mtu) {
         Ok(s) => s,
         Err(e) => {
             debug!(addr = %cand.addr, error = %e, "failed to start probe netstack");
@@ -201,7 +376,6 @@ async fn probe_single_candidate(
         }
     };
 
-    // Stage 1: Verify end-to-end tunnel data plane via /cdn-cgi/trace
     let trace = match fetch_trace(&stack.handle, Duration::from_secs(7)).await {
         Ok(t) => t,
         Err(e) => {
@@ -211,11 +385,16 @@ async fn probe_single_candidate(
         }
     };
 
-    // Stage 2: Verify upload path isn't packet-cut
-    let (upload_passed, upload_mbps) = if verify_kb == 0 {
+    let (upload_passed, upload_mbps) = if args.hunt_verify_kb == 0 {
         (true, 0.0)
     } else {
-        match run_upload_test(&stack.handle, verify_kb * 1024, Duration::from_secs(20)).await {
+        match run_upload_test(
+            &stack.handle,
+            args.hunt_verify_kb * 1024,
+            Duration::from_secs(20),
+        )
+        .await
+        {
             Ok(rep) if rep.http_status == 200 => (true, rep.mbps),
             Ok(rep) => {
                 debug!(addr = %cand.addr, status = rep.http_status, "upload check non-200");
@@ -233,13 +412,13 @@ async fn probe_single_candidate(
     let res = VerifiedGateway {
         gateway: cand.addr,
         sni: cand.sni,
-        transport: transport_mode.to_string(),
-        opener: if transport_mode == "h3" {
-            opener.to_string()
+        transport: pass.proto.to_string(),
+        opener: if pass.proto == "h3" {
+            pass.opener.to_string()
         } else {
             "none".to_string()
         },
-        fragmented: frag_cfg.is_some(),
+        fragmented: pass.frag.is_some(),
         rtt_ms,
         upload_passed,
         upload_mbps,
@@ -276,16 +455,15 @@ pub fn sort_gateways(gateways: &mut [VerifiedGateway]) {
     });
 }
 
-/// Format a scoreboard table of hunted gateways.
 pub fn format_scoreboard(gateways: &[VerifiedGateway]) -> String {
     if gateways.is_empty() {
-        return "No working MASQUE gateways found.".to_string();
+        return "No working gateways found.".to_string();
     }
     let mut out = String::new();
     out.push_str("\n=========================================================================================\n");
     out.push_str(" NYXMESH GATEWAY HUNT SCOREBOARD (Trace + Upload Verification)\n");
     out.push_str("=========================================================================================\n");
-    out.push_str("Gateway                | Proto | SNI             | RTT   | Upload     | Colo | Exit IP\n");
+    out.push_str("Gateway                | Proto  | SNI             | RTT   | Upload     | Colo | Exit IP\n");
     out.push_str("-----------------------------------------------------------------------------------------\n");
     for g in gateways {
         let up_str = if g.upload_passed {
@@ -295,13 +473,13 @@ pub fn format_scoreboard(gateways: &[VerifiedGateway]) -> String {
         };
         let proto = if g.transport == "h3" {
             format!("h3/{}", g.opener)
-        } else if g.fragmented {
+        } else if g.transport == "h2" && g.fragmented {
             "h2/frg".to_string()
         } else {
-            "h2".to_string()
+            g.transport.clone()
         };
         out.push_str(&format!(
-            "{:<22} | {:<5} | {:<15} | {:>4}ms | {:<10} | {:<4} | {}\n",
+            "{:<22} | {:<6} | {:<15} | {:>4}ms | {:<10} | {:<4} | {}\n",
             g.gateway, proto, g.sni, g.rtt_ms, up_str, g.colo, g.exit_ip
         ));
     }
@@ -313,23 +491,88 @@ pub fn format_scoreboard(gateways: &[VerifiedGateway]) -> String {
 pub async fn establish_best_tunnel(
     args: &TransportArgs,
     identity: &Identity,
-) -> Result<(crate::tls::ActiveTunnel, VerifiedGateway)> {
-    let frag_cfg = FragmentConfig::from_ranges(&args.fragment_size, &args.fragment_delay)?;
+) -> Result<(ActiveTunnel, VerifiedGateway)> {
+    let base_frag = FragmentConfig::from_ranges(
+        &args.fragment_size,
+        &args.fragment_delay,
+        args.tls_record_split,
+    )?;
+    let ech_mode = resolve_ech_mode(
+        args.ech.as_deref(),
+        &args.ech_domain,
+        &args.ech_dns,
+        args.ech_grease,
+    )
+    .await?;
     let snis = parse_sni_list(&args.sni);
+    let awg = awg_from_args(args);
 
-    // 1. Explicit pinned peer
     if let Some(peer) = args.peer {
         let sni = snis[0].clone();
-        let modes: Vec<(&str, bool)> = match args.transport {
-            TransportMode::H3 => vec![("h3", false)],
-            TransportMode::H2 => vec![("h2", args.fragment)],
-            TransportMode::Auto => vec![("h3", false), ("h2", true)],
+        let modes: Vec<&str> = match args.transport {
+            TransportMode::H3 => vec!["h3"],
+            TransportMode::H2 => vec!["h2"],
+            TransportMode::Wg => vec!["wg"],
+            TransportMode::Awg => vec!["awg"],
+            TransportMode::Auto => vec!["h3", "h2", "awg"],
         };
         let mut last_err = None;
-        for (mode, use_frag) in modes {
+        for mode in modes {
             let res = match mode {
-                "h3" => connect_h3(peer, &sni, args.opener, identity, args.mtu, Duration::from_secs(10)).await,
-                "h2" => connect_h2(peer, &sni, if use_frag { Some(frag_cfg) } else { None }, identity, Duration::from_secs(10)).await,
+                "h3" => {
+                    connect_h3(
+                        peer,
+                        &sni,
+                        args.opener,
+                        args.noize,
+                        args.quic_split_initial,
+                        args.tls_profile,
+                        ech_mode.clone(),
+                        identity,
+                        args.mtu,
+                        Duration::from_secs(10),
+                    )
+                    .await
+                }
+                "h2" => {
+                    let mut frag = base_frag;
+                    if args.transport == TransportMode::Auto {
+                        frag.record_split = true;
+                    }
+                    let frag_opt = if args.fragment
+                        || args.tls_record_split
+                        || args.transport == TransportMode::Auto
+                    {
+                        Some(frag)
+                    } else {
+                        None
+                    };
+                    connect_h2(
+                        peer,
+                        &sni,
+                        frag_opt,
+                        args.desync,
+                        args.fake_ttl,
+                        &args.fake_sni,
+                        args.tls_profile,
+                        ech_mode.clone(),
+                        identity,
+                        Duration::from_secs(10),
+                    )
+                    .await
+                }
+                "wg" | "awg" => {
+                    connect_wireguard(
+                        peer,
+                        identity,
+                        args.wg_peer_key.as_deref(),
+                        &awg,
+                        args.noize,
+                        mode == "awg",
+                        Duration::from_secs(10),
+                    )
+                    .await
+                }
                 _ => unreachable!(),
             };
             match res {
@@ -339,7 +582,7 @@ pub async fn establish_best_tunnel(
                         sni: sni.clone(),
                         transport: mode.to_string(),
                         opener: args.opener.to_string(),
-                        fragmented: use_frag,
+                        fragmented: args.fragment || args.tls_record_split,
                         rtt_ms: t.rtt_ms,
                         upload_passed: true,
                         upload_mbps: 0.0,
@@ -358,7 +601,6 @@ pub async fn establish_best_tunnel(
         return Err(last_err.unwrap_or_else(|| anyhow!("failed to connect to pinned peer {}", peer)));
     }
 
-    // 2. Try cached verified gateways first unless --no-cache
     if !args.no_cache {
         if let Ok(mut cache) = GatewayCache::load(&args.cache) {
             sort_gateways(&mut cache.gateways);
@@ -367,49 +609,106 @@ pub async fn establish_best_tunnel(
                     TransportMode::Auto => true,
                     TransportMode::H3 => gw.transport == "h3",
                     TransportMode::H2 => gw.transport == "h2",
+                    TransportMode::Wg => gw.transport == "wg",
+                    TransportMode::Awg => gw.transport == "awg",
                 };
                 if !matches_mode {
                     continue;
                 }
                 info!(gateway = %gw.gateway, transport = %gw.transport, sni = %gw.sni, "Trying cached verified gateway...");
-                let res = if gw.transport == "h3" {
-                    connect_h3(gw.gateway, &gw.sni, args.opener, identity, args.mtu, Duration::from_secs(8)).await
-                } else {
-                    connect_h2(
-                        gw.gateway,
-                        &gw.sni,
-                        if gw.fragmented || args.fragment { Some(frag_cfg) } else { None },
-                        identity,
-                        Duration::from_secs(8),
-                    )
-                    .await
-                };
-                if let Ok(t) = res {
+                if let Ok(t) = connect_verified(
+                    &gw,
+                    args,
+                    base_frag,
+                    ech_mode.clone(),
+                    &awg,
+                    identity,
+                )
+                .await
+                {
                     return Ok((t, gw));
                 }
             }
         }
     }
 
-    // 3. Full dynamic hunt
     let hunted = hunt_gateways(args, identity).await?;
     for gw in hunted {
-        let res = if gw.transport == "h3" {
-            connect_h3(gw.gateway, &gw.sni, args.opener, identity, args.mtu, Duration::from_secs(8)).await
-        } else {
-            connect_h2(
-                gw.gateway,
-                &gw.sni,
-                if gw.fragmented || args.fragment { Some(frag_cfg) } else { None },
-                identity,
-                Duration::from_secs(8),
-            )
-            .await
-        };
-        if let Ok(t) = res {
+        if let Ok(t) = connect_verified(
+            &gw,
+            args,
+            base_frag,
+            ech_mode.clone(),
+            &awg,
+            identity,
+        )
+        .await
+        {
             return Ok((t, gw));
         }
     }
 
-    Err(anyhow!("exhausted all candidate gateways without establishing a working MASQUE tunnel"))
+    Err(anyhow!(
+        "exhausted all candidate gateways without establishing a working tunnel"
+    ))
+}
+
+async fn connect_verified(
+    gw: &VerifiedGateway,
+    args: &TransportArgs,
+    base_frag: FragmentConfig,
+    ech_mode: Option<EchMode>,
+    awg: &AwgConfig,
+    identity: &Identity,
+) -> Result<ActiveTunnel> {
+    match gw.transport.as_str() {
+        "h3" => {
+            connect_h3(
+                gw.gateway,
+                &gw.sni,
+                args.opener,
+                args.noize,
+                args.quic_split_initial,
+                args.tls_profile,
+                ech_mode,
+                identity,
+                args.mtu,
+                Duration::from_secs(8),
+            )
+            .await
+        }
+        "h2" => {
+            let frag_opt = if gw.fragmented || args.fragment || args.tls_record_split {
+                Some(base_frag)
+            } else {
+                None
+            };
+            connect_h2(
+                gw.gateway,
+                &gw.sni,
+                frag_opt,
+                args.desync,
+                args.fake_ttl,
+                &args.fake_sni,
+                args.tls_profile,
+                ech_mode,
+                identity,
+                Duration::from_secs(8),
+            )
+            .await
+        }
+        "wg" | "awg" => {
+            connect_wireguard(
+                gw.gateway,
+                identity,
+                args.wg_peer_key.as_deref(),
+                awg,
+                args.noize,
+                gw.transport == "awg",
+                Duration::from_secs(8),
+            )
+            .await
+        }
+        other => anyhow::bail!("unknown transport {}", other),
+    }
 }

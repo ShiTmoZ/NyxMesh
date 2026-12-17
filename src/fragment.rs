@@ -14,6 +14,8 @@ pub struct FragmentConfig {
     pub max_size: usize,
     pub min_delay_ms: u64,
     pub max_delay_ms: u64,
+    /// When true, split a TLS Handshake (`0x16`) record into multiple smaller valid TLS Handshake records.
+    pub record_split: bool,
 }
 
 impl Default for FragmentConfig {
@@ -23,12 +25,13 @@ impl Default for FragmentConfig {
             max_size: 16,
             min_delay_ms: 2,
             max_delay_ms: 10,
+            record_split: false,
         }
     }
 }
 
 impl FragmentConfig {
-    pub fn from_ranges(size_range: &str, delay_range: &str) -> Result<Self> {
+    pub fn from_ranges(size_range: &str, delay_range: &str, record_split: bool) -> Result<Self> {
         let (min_s, max_s) = parse_usize_range(size_range).context("invalid --fragment-size")?;
         let (min_d, max_d) = parse_u64_range(delay_range).context("invalid --fragment-delay")?;
         Ok(Self {
@@ -36,6 +39,7 @@ impl FragmentConfig {
             max_size: max_s.max(min_s.max(1)),
             min_delay_ms: min_d,
             max_delay_ms: max_d.max(min_d),
+            record_split,
         })
     }
 }
@@ -58,6 +62,43 @@ fn parse_u64_range(spec: &str) -> Result<(u64, u64)> {
     }
 }
 
+/// If `data` is a single TLS Handshake record (`0x16`), split its body into multiple smaller
+/// valid TLS Handshake records (`0x16, ver, chunk_len, chunk`).
+pub fn split_tls_handshake_records(data: &[u8], min_rec: usize, max_rec: usize) -> Vec<u8> {
+    if data.len() <= 5 || data[0] != 0x16 {
+        return data.to_vec();
+    }
+    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    if 5 + rec_len != data.len() || rec_len <= min_rec.max(8) {
+        return data.to_vec();
+    }
+
+    let ver_hi = data[1];
+    let ver_lo = data[2];
+    let payload = &data[5..];
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut offset = 0usize;
+    let lo = min_rec.clamp(8, 256);
+    let hi = max_rec.max(lo).clamp(lo, 256);
+
+    while offset < payload.len() {
+        let piece_len = if lo == hi {
+            lo
+        } else {
+            rand::thread_rng().gen_range(lo..=hi)
+        }
+        .min(payload.len() - offset);
+
+        out.push(0x16);
+        out.push(ver_hi);
+        out.push(ver_lo);
+        out.extend_from_slice(&(piece_len as u16).to_be_bytes());
+        out.extend_from_slice(&payload[offset..offset + piece_len]);
+        offset += piece_len;
+    }
+    out
+}
+
 enum FragmentState {
     /// Initial state before the TLS ClientHello write has started.
     ReadyForClientHello,
@@ -73,8 +114,8 @@ enum FragmentState {
     Passthrough,
 }
 
-/// Wraps an async TCP stream to fragment the first outbound write (TLS ClientHello)
-/// into small randomized chunks separated by short millisecond delays.
+/// Wraps an async TCP stream to fragment (and optionally TLS-record-split) the first outbound
+/// write (TLS ClientHello) into small randomized chunks separated by short millisecond delays.
 pub struct FragmentingStream<S> {
     inner: S,
     cfg: FragmentConfig,
@@ -141,9 +182,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentingStream<S> {
                     if data.is_empty() {
                         return Poll::Ready(Ok(0));
                     }
-                    let first_chunk = next_chunk_size_for(&me.cfg).min(data.len());
+                    let wire_buf = if me.cfg.record_split {
+                        split_tls_handshake_records(data, 16, 40)
+                    } else {
+                        data.to_vec()
+                    };
+                    let first_chunk = next_chunk_size_for(&me.cfg).min(wire_buf.len());
                     me.state = FragmentState::SendingFragments {
-                        buf: data.to_vec(),
+                        buf: wire_buf,
                         offset: 0,
                         chunk_end: first_chunk,
                         delay: None,
@@ -261,6 +307,7 @@ mod tests {
             max_size: 8,
             min_delay_ms: 0,
             max_delay_ms: 1,
+            record_split: false,
         };
         let mut stream = FragmentingStream::new(sink, cfg);
 
@@ -281,5 +328,32 @@ mod tests {
         assert_eq!(guard.last().unwrap(), second);
         let reassembled: Vec<u8> = guard[..count_after_hello].concat();
         assert_eq!(reassembled.as_slice(), hello);
+    }
+
+    #[test]
+    fn tls_record_splitter_produces_valid_handshake_records() {
+        let body = vec![0xAAu8; 120];
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&body);
+
+        let split = split_tls_handshake_records(&rec, 16, 32);
+        assert!(split.len() > rec.len());
+
+        let mut pos = 0usize;
+        let mut collected = Vec::new();
+        let mut count = 0usize;
+        while pos < split.len() {
+            assert_eq!(split[pos], 0x16);
+            assert_eq!(split[pos + 1], 0x03);
+            assert_eq!(split[pos + 2], 0x01);
+            let len = u16::from_be_bytes([split[pos + 3], split[pos + 4]]) as usize;
+            assert!(len >= 16 || pos + 5 + len == split.len());
+            collected.extend_from_slice(&split[pos + 5..pos + 5 + len]);
+            pos += 5 + len;
+            count += 1;
+        }
+        assert!(count >= 4);
+        assert_eq!(collected, body);
     }
 }

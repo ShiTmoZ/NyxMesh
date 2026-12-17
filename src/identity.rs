@@ -1,3 +1,5 @@
+use crate::cli::{DesyncMode, TlsProfile};
+use crate::desync::apply_tcp_desync;
 use crate::fragment::{FragmentConfig, FragmentingStream};
 use crate::tls::build_registration_tls_config;
 use anyhow::{anyhow, Context, Result};
@@ -23,9 +25,21 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 pub const DEFAULT_MASQUE_PEER_SPKI_B64: &str =
     "BM89N6r3P6f7c2sX7v/0d4f5M4wJ1s2k3l4m5n6o7p8q9r0s1t2u3v4w5x6y7z8A9B0C1D2E3F4=";
 
-const WARP_API_HOST: &str = "api.cloudflareclient.com";
+/// Default Cloudflare WARP WireGuard server public key (Base64).
+pub const DEFAULT_WG_PEER_PUBLIC_B64: &str =
+    "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+
+const PRIMARY_WARP_API_HOST: &str = "api.devices.cloudflare.com";
+const FALLBACK_WARP_API_HOST: &str = "api.cloudflareclient.com";
 const WARP_REG_PATH: &str = "/v0a2158/reg";
-const WARP_REG_URL: &str = "https://api.cloudflareclient.com/v0a2158/reg";
+
+#[derive(Debug, Clone, Default)]
+pub struct RegOverrides {
+    pub api_host: Option<String>,
+    pub api_sni: Option<String>,
+    pub api_address: Option<String>,
+    pub reg_proxy: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Identity {
@@ -37,7 +51,17 @@ pub struct Identity {
     pub cert_pem: String,
     pub p256_public_spki_b64: String,
     pub peer_public_key_b64: String,
+    #[serde(default)]
+    pub wg_private_key_b64: String,
+    #[serde(default = "default_wg_peer_key")]
+    pub wg_peer_public_key_b64: String,
+    #[serde(default)]
+    pub client_id_b64: String,
     pub created_at: String,
+}
+
+fn default_wg_peer_key() -> String {
+    DEFAULT_WG_PEER_PUBLIC_B64.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,7 +73,17 @@ struct RegResponse {
 
 #[derive(Debug, Deserialize)]
 struct RegConfig {
+    #[serde(default)]
+    client_id: String,
     interface: RegInterface,
+    #[serde(default)]
+    peers: Vec<RegPeer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegPeer {
+    #[serde(default)]
+    public_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,11 +98,11 @@ struct RegAddresses {
 }
 
 impl Identity {
-    /// Load identity from `path`, or register a fresh WARP MASQUE device if missing (or `force` is set).
+    /// Load identity from `path`, or register a fresh dual MASQUE+WireGuard WARP device.
     pub async fn load_or_register(
         path: &Path,
         force: bool,
-        reg_proxy: Option<&str>,
+        overrides: &RegOverrides,
     ) -> Result<Self> {
         if !force && path.exists() {
             let raw = std::fs::read_to_string(path)
@@ -79,37 +113,39 @@ impl Identity {
                 device_id = %id.device_id,
                 ipv4 = %id.ipv4,
                 ipv6 = %id.ipv6,
-                "Loaded MASQUE identity from {}",
+                "Loaded identity from {}",
                 path.display()
             );
             return Ok(id);
         }
 
-        let id = Self::register_new(reg_proxy).await?;
-        let toml_text = toml::to_string_pretty(&id)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, toml_text)
-            .with_context(|| format!("failed to write identity file {}", path.display()))?;
+        let id = Self::register_new(overrides).await?;
+        save_identity_toml(path, &id)?;
         info!(
             device_id = %id.device_id,
             ipv4 = %id.ipv4,
             ipv6 = %id.ipv6,
-            "Registered and saved new MASQUE identity to {}",
+            "Registered and saved new dual MASQUE+WireGuard identity to {}",
             path.display()
         );
         Ok(id)
     }
 
-    /// Perform Cloudflare WARP device registration and enroll a P-256 MASQUE public key.
-    /// Automatically falls back to fragmented TLS + alternate SNI & edge IPs if direct TLS is blocked.
-    pub async fn register_new(reg_proxy: Option<&str>) -> Result<Self> {
-        // Baseline X25519 key for initial /reg call
+    /// Import an existing TOML identity file into `dest_path`.
+    pub fn import_from_file(src_path: &Path, dest_path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(src_path)
+            .with_context(|| format!("failed to read source identity {}", src_path.display()))?;
+        let id: Identity = toml::from_str(&raw)
+            .with_context(|| format!("invalid NyxMesh identity TOML {}", src_path.display()))?;
+        save_identity_toml(dest_path, &id)?;
+        Ok(id)
+    }
+
+    /// Register a new WARP device (X25519 WireGuard + P-256 MASQUE mTLS) without requiring an external VPN.
+    pub async fn register_new(overrides: &RegOverrides) -> Result<Self> {
         let wg_secret = X25519Secret::random_from_rng(OsRng);
         let wg_pub = X25519Public::from(&wg_secret);
+        let wg_private_key_b64 = BASE64.encode(wg_secret.to_bytes());
         let wg_pub_b64 = BASE64.encode(wg_pub.as_bytes());
         let install_id = random_alnum(22);
 
@@ -125,14 +161,14 @@ impl Identity {
         })
         .to_string();
 
-        let mut preferred_route: Option<(IpAddr, String)> = None;
+        let mut working_route: Option<RouteCandidate> = None;
         let reg_text = warp_api_json_request(
             "POST",
             WARP_REG_PATH,
             None,
             &reg_body,
-            reg_proxy,
-            &mut preferred_route,
+            overrides,
+            &mut working_route,
         )
         .await
         .context("WARP registration POST failed")?;
@@ -140,7 +176,6 @@ impl Identity {
         let reg: RegResponse =
             serde_json::from_str(&reg_text).context("unexpected WARP registration JSON")?;
 
-        // Generate P-256 identity keypair & self-signed client certificate
         let p256_secret = SecretKey::random(&mut OsRng);
         let key_pem = p256_secret
             .to_pkcs8_pem(LineEnding::LF)
@@ -159,7 +194,6 @@ impl Identity {
             .context("rcgen self-signed certificate generation failed")?;
         let cert_pem = cert.pem();
 
-        // Enroll P-256 key for MASQUE transport (reusing working anti-DPI route if found above)
         let patch_path = format!("{}/{}", WARP_REG_PATH, reg.id);
         let patch_body = serde_json::json!({
             "key": p256_public_spki_b64,
@@ -174,8 +208,8 @@ impl Identity {
             &patch_path,
             Some(&reg.token),
             &patch_body,
-            reg_proxy,
-            &mut preferred_route,
+            overrides,
+            &mut working_route,
         )
         .await
         .context("MASQUE P-256 key enrollment PATCH failed")?;
@@ -198,6 +232,13 @@ impl Identity {
             .next()
             .unwrap_or("2606:4700:110::2")
             .to_string();
+        let wg_peer_public_key_b64 = reg
+            .config
+            .peers
+            .first()
+            .map(|p| p.public_key.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_wg_peer_key);
 
         Ok(Self {
             device_id: reg.id,
@@ -208,11 +249,13 @@ impl Identity {
             cert_pem,
             p256_public_spki_b64,
             peer_public_key_b64: DEFAULT_MASQUE_PEER_SPKI_B64.to_string(),
+            wg_private_key_b64,
+            wg_peer_public_key_b64,
+            client_id_b64: reg.config.client_id,
             created_at: Utc::now().to_rfc3339(),
         })
     }
 
-    /// Convert stored PKCS#8 PEM private key into Base64-encoded SEC1 EC DER (for Clash/Mihomo).
     pub fn sec1_private_key_b64(&self) -> Result<String> {
         let sk = SecretKey::from_pkcs8_pem(&self.key_pem)
             .context("failed to parse P-256 PKCS#8 PEM key")?;
@@ -222,7 +265,6 @@ impl Identity {
         Ok(BASE64.encode(sec1.as_slice()))
     }
 
-    /// Extract rustls client certificate chain and private key for mTLS.
     pub fn rustls_client_auth(
         &self,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -234,9 +276,9 @@ impl Identity {
         ))
     }
 
-    /// Build a synthetic test identity without network calls (useful for unit tests).
     #[cfg(test)]
     pub fn synthetic_for_test() -> Result<Self> {
+        let wg_secret = X25519Secret::random_from_rng(OsRng);
         let p256_secret = SecretKey::random(&mut OsRng);
         let key_pem = p256_secret.to_pkcs8_pem(LineEnding::LF)?.to_string();
         let spki_der = p256_secret.public_key().to_public_key_der()?;
@@ -252,9 +294,32 @@ impl Identity {
             cert_pem: cert.pem(),
             p256_public_spki_b64,
             peer_public_key_b64: DEFAULT_MASQUE_PEER_SPKI_B64.into(),
+            wg_private_key_b64: BASE64.encode(wg_secret.to_bytes()),
+            wg_peer_public_key_b64: DEFAULT_WG_PEER_PUBLIC_B64.into(),
+            client_id_b64: "AAAA".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
         })
     }
+}
+
+fn save_identity_toml(path: &Path, id: &Identity) -> Result<()> {
+    let toml_text = toml::to_string_pretty(id)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, toml_text)
+        .with_context(|| format!("failed to write identity file {}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RouteCandidate {
+    addr: SocketAddr,
+    sni: String,
+    host: String,
+    desync: bool,
 }
 
 async fn warp_api_json_request(
@@ -262,74 +327,85 @@ async fn warp_api_json_request(
     path: &str,
     auth_bearer: Option<&str>,
     body_json: &str,
-    reg_proxy: Option<&str>,
-    preferred_route: &mut Option<(IpAddr, String)>,
+    overrides: &RegOverrides,
+    working_route: &mut Option<RouteCandidate>,
 ) -> Result<String> {
-    if let Some(proxy_url) = reg_proxy {
-        return reqwest_api_call(method, path, auth_bearer, body_json, Some(proxy_url)).await;
+    if let Some(proxy_url) = overrides.reg_proxy.as_deref() {
+        let host = overrides.api_host.as_deref().unwrap_or(PRIMARY_WARP_API_HOST);
+        return reqwest_api_call(host, method, path, auth_bearer, body_json, Some(proxy_url)).await;
     }
 
-    // If an anti-DPI route already worked in this session (e.g. POST succeeded -> reuse for PATCH), try it first
-    if let Some((ip, sni)) = preferred_route.clone() {
-        if let Ok(text) =
-            fragmented_tls_api_call(ip, &sni, method, path, auth_bearer, body_json).await
-        {
+    if let Some(route) = working_route.clone() {
+        if let Ok(text) = evasion_api_call(&route, method, path, auth_bearer, body_json).await {
             return Ok(text);
         }
     }
 
-    // Fast path: direct HTTPS via reqwest
-    let direct_err = match reqwest_api_call(method, path, auth_bearer, body_json, None).await {
-        Ok(text) => return Ok(text),
-        Err(e) => e,
-    };
+    // Stage 1: Direct fast-path on `api.devices.cloudflare.com` (not ending in cloudflareclient.com)
+    let primary_host = overrides.api_host.as_deref().unwrap_or(PRIMARY_WARP_API_HOST);
+    let direct_err =
+        match reqwest_api_call(primary_host, method, path, auth_bearer, body_json, None).await {
+            Ok(text) => return Ok(text),
+            Err(e) => e,
+        };
 
     warn!(
+        host = primary_host,
         error = %direct_err,
-        "Direct WARP registration blocked or failed; retrying with Fragmented TLS + alternate SNI & edge IPs (no VPN needed)..."
+        "Direct WARP registration blocked or timed out; retrying with TLS Record-Split, Fragmentation & Fake-TTL Desync..."
     );
 
-    let routes = build_registration_routes().await;
+    let routes = build_registration_routes(overrides).await;
     let mut last_err = direct_err;
 
-    for (ip, sni) in routes {
-        debug!(ip = %ip, sni = %sni, method, "Trying anti-DPI registration route");
-        match fragmented_tls_api_call(ip, &sni, method, path, auth_bearer, body_json).await {
+    for route in routes {
+        debug!(
+            addr = %route.addr,
+            sni = %route.sni,
+            host = %route.host,
+            desync = route.desync,
+            method,
+            "Trying anti-DPI registration route"
+        );
+        match evasion_api_call(&route, method, path, auth_bearer, body_json).await {
             Ok(text) => {
-                info!(ip = %ip, sni = %sni, "Anti-DPI WARP registration succeeded without VPN");
-                *preferred_route = Some((ip, sni));
+                info!(
+                    addr = %route.addr,
+                    sni = %route.sni,
+                    host = %route.host,
+                    desync = route.desync,
+                    "Zero-VPN anti-DPI WARP registration succeeded"
+                );
+                *working_route = Some(route);
                 return Ok(text);
             }
             Err(e) => {
-                debug!(ip = %ip, sni = %sni, error = %e, "Registration route failed");
+                debug!(addr = %route.addr, sni = %route.sni, error = %e, "Registration route failed");
                 last_err = e;
             }
         }
     }
 
     Err(anyhow!(
-        "all direct and fragmented anti-DPI registration routes failed (last error: {}). You can supply `--reg-proxy socks5h://127.0.0.1:PORT` or `nyxmesh register --reg-proxy ...`",
+        "all direct and anti-DPI registration routes failed (last error: {}). Options:\n  1) Pass `--reg-proxy socks5h://127.0.0.1:PORT`\n  2) Pass `--import-identity path/to/identity.toml`",
         last_err
     ))
 }
 
 async fn reqwest_api_call(
+    api_host: &str,
     method: &str,
     path: &str,
     auth_bearer: Option<&str>,
     body_json: &str,
     proxy_url: Option<&str>,
 ) -> Result<String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(9));
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
     if let Some(p) = proxy_url {
         builder = builder.proxy(reqwest::Proxy::all(p).context("invalid --reg-proxy URL")?);
     }
     let client = builder.build()?;
-    let url = if path == WARP_REG_PATH {
-        WARP_REG_URL.to_string()
-    } else {
-        format!("https://{}{}", WARP_API_HOST, path)
-    };
+    let url = format!("https://{}{}", api_host, path);
 
     let mut req = match method {
         "POST" => client.post(&url),
@@ -354,39 +430,74 @@ async fn reqwest_api_call(
     Ok(text)
 }
 
-async fn build_registration_routes() -> Vec<(IpAddr, String)> {
-    const HARDCODED: &[(&str, &str)] = &[
-        ("162.159.143.174", "consumer-masque.cloudflareclient.com"),
-        ("172.66.3.170", "consumer-masque.cloudflareclient.com"),
-        ("162.159.199.1", "api.cloudflareclient.com"),
-        ("162.159.143.174", "api.cloudflareclient.com"),
-        ("172.66.3.170", "api.cloudflareclient.com"),
-        ("162.159.199.2", "consumer-masque.cloudflareclient.com"),
-        ("104.16.132.229", "consumer-masque.cloudflareclient.com"),
+async fn build_registration_routes(overrides: &RegOverrides) -> Vec<RouteCandidate> {
+    let mut routes: Vec<RouteCandidate> = Vec::new();
+    let mut seen: HashSet<RouteCandidate> = HashSet::new();
+    let mut push_unique = |addr: SocketAddr, sni: &str, host: &str, desync: bool| {
+        let rc = RouteCandidate {
+            addr,
+            sni: sni.to_string(),
+            host: host.to_string(),
+            desync,
+        };
+        if seen.insert(rc.clone()) {
+            routes.push(rc);
+        }
+    };
+
+    // Custom override if specified
+    if let Some(addr_str) = overrides.api_address.as_deref() {
+        let parsed: Option<SocketAddr> = addr_str
+            .parse()
+            .ok()
+            .or_else(|| addr_str.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 443)));
+        if let Some(addr) = parsed {
+            let host = overrides.api_host.as_deref().unwrap_or(PRIMARY_WARP_API_HOST);
+            let sni = overrides.api_sni.as_deref().unwrap_or(host);
+            push_unique(addr, sni, host, false);
+            push_unique(addr, sni, host, true);
+        }
+    }
+
+    let devices_ips = ["162.159.137.105:443", "162.159.138.105:443"];
+    let client_ips = [
+        "162.159.143.174:443",
+        "172.66.3.170:443",
+        "162.159.199.1:443",
+        "162.159.198.2:443",
     ];
 
-    let mut routes: Vec<(IpAddr, String)> = Vec::new();
-    let mut seen: HashSet<(IpAddr, String)> = HashSet::new();
-
-    for &(ip_str, sni) in HARDCODED {
-        if let Ok(ip) = ip_str.parse::<IpAddr>() {
-            let key = (ip, sni.to_string());
-            if seen.insert(key.clone()) {
-                routes.push(key);
+    // Stage A: Record-split + Fragmented TLS on `api.devices.cloudflare.com` (plain, then Fake-TTL)
+    for desync in [false, true] {
+        for addr_s in devices_ips {
+            if let Ok(addr) = addr_s.parse() {
+                push_unique(addr, PRIMARY_WARP_API_HOST, PRIMARY_WARP_API_HOST, desync);
             }
         }
     }
 
+    // Dynamic DNS lookup on `api.devices.cloudflare.com`
     if let Ok(Ok(addrs)) =
-        tokio::time::timeout(Duration::from_secs(3), lookup_host("api.cloudflareclient.com:443"))
+        tokio::time::timeout(Duration::from_secs(3), lookup_host("api.devices.cloudflare.com:443"))
             .await
     {
         for sa in addrs {
-            for sni in ["consumer-masque.cloudflareclient.com", "api.cloudflareclient.com"] {
-                let key = (sa.ip(), sni.to_string());
-                if seen.insert(key.clone()) {
-                    routes.push(key);
-                }
+            push_unique(sa, PRIMARY_WARP_API_HOST, PRIMARY_WARP_API_HOST, false);
+            push_unique(sa, PRIMARY_WARP_API_HOST, PRIMARY_WARP_API_HOST, true);
+        }
+    }
+
+    // Stage B: Record-split + Fragmented TLS + alternate SNI on `api.cloudflareclient.com`
+    for desync in [false, true] {
+        for addr_s in client_ips {
+            if let Ok(addr) = addr_s.parse() {
+                push_unique(
+                    addr,
+                    "consumer-masque.cloudflareclient.com",
+                    FALLBACK_WARP_API_HOST,
+                    desync,
+                );
+                push_unique(addr, FALLBACK_WARP_API_HOST, FALLBACK_WARP_API_HOST, desync);
             }
         }
     }
@@ -394,41 +505,44 @@ async fn build_registration_routes() -> Vec<(IpAddr, String)> {
     routes
 }
 
-async fn fragmented_tls_api_call(
-    ip: IpAddr,
-    sni: &str,
+async fn evasion_api_call(
+    route: &RouteCandidate,
     method: &str,
     path: &str,
     auth_bearer: Option<&str>,
     body_json: &str,
 ) -> Result<String> {
-    let target = SocketAddr::new(ip, 443);
-    let tcp = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(target))
+    let mut tcp = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(route.addr))
         .await
-        .map_err(|_| anyhow!("TCP connect timeout to {}", target))??;
+        .map_err(|_| anyhow!("TCP connect timeout to {}", route.addr))??;
     let _ = tcp.set_nodelay(true);
 
+    if route.desync {
+        apply_tcp_desync(&mut tcp, DesyncMode::FakeTtl, 3, "chatgpt.com").await?;
+    }
+
     let frag_cfg = FragmentConfig {
-        min_size: 3,
-        max_size: 8,
-        min_delay_ms: 4,
-        max_delay_ms: 12,
+        min_size: 4,
+        max_size: 10,
+        min_delay_ms: 3,
+        max_delay_ms: 9,
+        record_split: true,
     };
     let frag_stream = FragmentingStream::new(tcp, frag_cfg);
 
-    let tls_cfg = build_registration_tls_config()?;
+    let tls_cfg = build_registration_tls_config(TlsProfile::Chrome, None)?;
     let connector = TlsConnector::from(tls_cfg);
-    let server_name = ServerName::try_from(sni.to_string())?;
+    let server_name = ServerName::try_from(route.sni.clone())?;
 
     let mut tls = tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name, frag_stream))
         .await
-        .map_err(|_| anyhow!("Fragmented TLS timeout to {} (SNI {})", target, sni))??;
+        .map_err(|_| anyhow!("Anti-DPI TLS timeout to {} (SNI {})", route.addr, route.sni))??;
 
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: okhttp/3.12.1\r\nCF-Client-Version: a-7.21-0721\r\nContent-Type: application/json\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n",
         method,
         path,
-        WARP_API_HOST,
+        route.host,
         body_json.len()
     );
     if let Some(tok) = auth_bearer {
@@ -443,7 +557,7 @@ async fn fragmented_tls_api_call(
     let mut raw = Vec::with_capacity(4096);
     tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut raw))
         .await
-        .map_err(|_| anyhow!("HTTP read timeout from {}", target))??;
+        .map_err(|_| anyhow!("HTTP read timeout from {}", route.addr))??;
 
     parse_http1_json_response(&raw)
 }

@@ -1,3 +1,5 @@
+use crate::cli::{DesyncMode, TlsProfile};
+use crate::desync::apply_tcp_desync;
 use crate::fragment::{FragmentConfig, FragmentingStream};
 use crate::identity::Identity;
 use crate::tls::{
@@ -6,6 +8,7 @@ use crate::tls::{
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
+use rustls::client::EchMode;
 use rustls_pki_types::ServerName;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,32 +19,90 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, trace};
 
-/// Establish a MASQUE CONNECT-IP tunnel over HTTP/2 (TCP/TLS) with optional ClientHello fragmentation.
+/// Establish a MASQUE CONNECT-IP tunnel over HTTP/2 (TCP/TLS) with optional TCP desync,
+/// TLS record-layer splitting, ClientHello fragmentation, TLS profile, and ECH.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_h2(
     target: SocketAddr,
     sni: &str,
     fragment: Option<FragmentConfig>,
+    desync: DesyncMode,
+    fake_ttl: u32,
+    fake_sni: &str,
+    tls_profile: TlsProfile,
+    ech_mode: Option<EchMode>,
     identity: &Identity,
     timeout: Duration,
 ) -> Result<ActiveTunnel> {
     let started = Instant::now();
 
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(target))
+    let mut tcp = tokio::time::timeout(timeout, TcpStream::connect(target))
         .await
         .map_err(|_| anyhow!("TCP connect timeout after {:?} to {}", timeout, target))?
         .with_context(|| format!("TCP connect failed to {}", target))?;
     let _ = tcp.set_nodelay(true);
 
-    let tls_cfg = Arc::new(build_masque_tls_config(identity, &[b"h2"])?);
+    if desync != DesyncMode::Off {
+        apply_tcp_desync(&mut tcp, desync, fake_ttl, fake_sni).await?;
+    }
+
+    let effective_frag = match (fragment, desync) {
+        (Some(cfg), _) => Some(cfg),
+        (None, DesyncMode::SplitSni) => Some(FragmentConfig {
+            min_size: 4,
+            max_size: 10,
+            min_delay_ms: 2,
+            max_delay_ms: 8,
+            record_split: true,
+        }),
+        _ => None,
+    };
+
+    let tls_cfg = Arc::new(build_masque_tls_config(
+        identity,
+        &[b"h2"],
+        tls_profile,
+        ech_mode,
+    )?);
     let connector = TlsConnector::from(tls_cfg);
     let server_name = ServerName::try_from(sni.to_string())
         .with_context(|| format!("invalid SNI hostname `{}`", sni))?;
 
-    if let Some(frag_cfg) = fragment {
-        let frag_stream = FragmentingStream::new(tcp, frag_cfg);
-        finish_h2_handshake(frag_stream, connector, server_name, target, sni, true, timeout, started).await
+    let mode_tag = if !matches!(desync, DesyncMode::Off) {
+        "h2+desync"
+    } else if effective_frag.map(|f| f.record_split).unwrap_or(false) {
+        "h2+rec-frag"
+    } else if effective_frag.is_some() {
+        "h2+fragment"
     } else {
-        finish_h2_handshake(tcp, connector, server_name, target, sni, false, timeout, started).await
+        "h2+plain"
+    };
+
+    if let Some(frag_cfg) = effective_frag {
+        let frag_stream = FragmentingStream::new(tcp, frag_cfg);
+        finish_h2_handshake(
+            frag_stream,
+            connector,
+            server_name,
+            target,
+            sni,
+            mode_tag,
+            timeout,
+            started,
+        )
+        .await
+    } else {
+        finish_h2_handshake(
+            tcp,
+            connector,
+            server_name,
+            target,
+            sni,
+            mode_tag,
+            timeout,
+            started,
+        )
+        .await
     }
 }
 
@@ -52,7 +113,7 @@ async fn finish_h2_handshake<S>(
     server_name: ServerName<'static>,
     target: SocketAddr,
     sni: &str,
-    fragmented: bool,
+    mode_tag: &str,
     timeout: Duration,
     started: Instant,
 ) -> Result<ActiveTunnel>
@@ -111,13 +172,12 @@ where
     }
 
     let rtt_ms = started.elapsed().as_millis() as u64;
-    debug!(target = %target, sni, fragmented, rtt_ms, "MASQUE HTTP/2 CONNECT-IP 200 OK");
+    debug!(target = %target, sni, mode_tag, rtt_ms, "MASQUE HTTP/2 CONNECT-IP 200 OK");
 
     let mut recv_body = response.into_body();
     let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
     let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(512);
 
-    // Outbound pump: raw IP -> RFC 9297 DATAGRAM capsule -> H2 DATA frame
     let out_task = tokio::spawn(async move {
         let _keep_client = client;
         while let Some(pkt) = rx_out.recv().await {
@@ -130,7 +190,6 @@ where
         }
     });
 
-    // Inbound pump: H2 DATA chunks -> reassemble RFC 9297 DATAGRAM capsules -> raw IP
     let in_task = tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         while let Some(chunk_res) = recv_body.data().await {
@@ -175,16 +234,10 @@ where
         }
     });
 
-    let label = if fragmented {
-        "h2+fragment".to_string()
-    } else {
-        "h2+plain".to_string()
-    };
-
     Ok(ActiveTunnel::new(
         tx_to_tunnel,
         rx_from_tunnel,
-        label,
+        mode_tag.to_string(),
         target,
         sni.to_string(),
         rtt_ms,

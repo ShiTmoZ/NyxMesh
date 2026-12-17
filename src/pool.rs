@@ -20,7 +20,7 @@ pub const DEFAULT_SNIS: &[&str] = &[
     "sciencedirect.com",
 ];
 
-/// Primary Cloudflare Anycast MASQUE IPv4 prefixes (AS13335 / AS209242).
+/// Primary Cloudflare Anycast MASQUE IPv4 prefixes (`AS13335` / `AS209242`).
 pub const PRIMARY_MASQUE_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
     ([162, 159, 198], 1, 254),
     ([162, 159, 199], 1, 254),
@@ -30,6 +30,17 @@ pub const PRIMARY_MASQUE_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
 pub const EXTENDED_MASQUE_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
     ([162, 159, 196], 1, 254),
     ([162, 159, 197], 1, 254),
+];
+
+/// Cloudflare WireGuard IPv4 prefixes (`162.159.192.0/24`, `.193`, `.195`, `188.114.96.0/22`).
+pub const WG_V4_PREFIXES: &[([u8; 3], u8, u8)] = &[
+    ([162, 159, 192], 1, 254),
+    ([162, 159, 193], 1, 254),
+    ([162, 159, 195], 1, 254),
+    ([188, 114, 96], 1, 254),
+    ([188, 114, 97], 1, 254),
+    ([188, 114, 98], 1, 254),
+    ([188, 114, 99], 1, 254),
 ];
 
 /// Cloudflare MASQUE IPv6 /48 bases (`2606:4700:103::/48`, `2606:4700:104::/48`).
@@ -43,6 +54,15 @@ pub const PRIORITY_V4_ANCHORS: &[Ipv4Addr] = &[
     Ipv4Addr::new(162, 159, 198, 1),
 ];
 
+/// Verified priority WireGuard IPv4 anchors.
+pub const PRIORITY_WG_V4_ANCHORS: &[Ipv4Addr] = &[
+    Ipv4Addr::new(162, 159, 192, 1),
+    Ipv4Addr::new(162, 159, 193, 1),
+    Ipv4Addr::new(162, 159, 195, 1),
+    Ipv4Addr::new(188, 114, 96, 1),
+    Ipv4Addr::new(188, 114, 97, 1),
+];
+
 /// Verified priority IPv6 anycast anchors.
 pub const PRIORITY_V6_ANCHORS: &[Ipv6Addr] = &[
     Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, 1),
@@ -54,6 +74,11 @@ pub const PRIORITY_V6_ANCHORS: &[Ipv6Addr] = &[
 /// Standard MASQUE ports ordered by empirical reliability (443 carries highest weight).
 pub const MASQUE_PORTS: &[u16] = &[443, 8443, 4500, 500, 1701, 4443, 8095];
 
+/// Standard Cloudflare WARP WireGuard ports.
+pub const WG_PORTS: &[u16] = &[
+    2408, 500, 1701, 4500, 854, 859, 864, 878, 880, 946, 1843, 2371, 4177, 7156,
+];
+
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub addr: SocketAddr,
@@ -61,7 +86,6 @@ pub struct Candidate {
     pub source: &'static str,
 }
 
-/// Parse comma-separated SNI string, falling back to `DEFAULT_SNIS` if empty.
 pub fn parse_sni_list(csv: &str) -> Vec<String> {
     let mut out: Vec<String> = csv
         .split(',')
@@ -75,7 +99,6 @@ pub fn parse_sni_list(csv: &str) -> Vec<String> {
     out
 }
 
-/// Parse a custom endpoints file (`ip`, `ip:port`, `[ipv6]`, or `[ipv6]:port`; `#` comments allowed).
 pub fn load_endpoints_file(path: &Path) -> Result<Vec<(IpAddr, Option<u16>)>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read endpoints file {}", path.display()))?;
@@ -101,7 +124,6 @@ pub fn parse_endpoints_str(text: &str) -> Vec<(IpAddr, Option<u16>)> {
     list
 }
 
-/// Discover dynamic MASQUE endpoints via DNS resolution of Cloudflare client hostnames.
 pub async fn discover_dns_endpoints(ip_family: IpFamily) -> Vec<IpAddr> {
     const HOSTS: &[&str] = &[
         "consumer-masque.cloudflareclient.com:443",
@@ -129,7 +151,7 @@ pub async fn discover_dns_endpoints(ip_family: IpFamily) -> Vec<IpAddr> {
     found.into_iter().collect()
 }
 
-/// Build a randomized, deduplicated candidate pool combining DNS, custom endpoints, and CIDR ranges.
+/// Build a randomized, deduplicated MASQUE candidate pool combining custom endpoints, DNS, anchors, and CIDRs.
 pub async fn build_candidate_pool(
     ip_family: IpFamily,
     snis: &[String],
@@ -138,7 +160,6 @@ pub async fn build_candidate_pool(
 ) -> Result<Vec<Candidate>> {
     let mut raw: Vec<(SocketAddr, &'static str)> = Vec::new();
 
-    // 1. Custom endpoints file (highest priority)
     if let Some(path) = endpoints_file {
         let custom = load_endpoints_file(path)?;
         for (ip, opt_port) in custom {
@@ -154,7 +175,6 @@ pub async fn build_candidate_pool(
         }
     }
 
-    // 2. Dynamic DNS discovery
     for ip in discover_dns_endpoints(ip_family).await {
         raw.push((SocketAddr::new(ip, 443), "dns"));
         raw.push((SocketAddr::new(ip, 8443), "dns"));
@@ -162,13 +182,10 @@ pub async fn build_candidate_pool(
 
     let mut rng = rand::thread_rng();
 
-    // 3. Verified priority IPv4 anycast anchors across all 7 MASQUE ports + random CIDR samples
     if matches!(ip_family, IpFamily::V4 | IpFamily::Dual) {
-        // Port 443 first on all 4 verified anchors
         for &v4 in PRIORITY_V4_ANCHORS {
             raw.push((SocketAddr::new(IpAddr::V4(v4), 443), "anchor-v4"));
         }
-        // All secondary verified MASQUE ports on top 3 anchors
         for &v4 in &PRIORITY_V4_ANCHORS[..3] {
             for &port in &MASQUE_PORTS[1..] {
                 raw.push((SocketAddr::new(IpAddr::V4(v4), port), "anchor-v4-port"));
@@ -225,7 +242,6 @@ pub async fn build_candidate_pool(
         }
     }
 
-    // Deduplicate SocketAddrs preserving priority order for files/DNS/anchors, then shuffle tail
     let mut seen_addrs = HashSet::new();
     let mut deduped = Vec::new();
     for item in raw {
@@ -234,7 +250,6 @@ pub async fn build_candidate_pool(
         }
     }
 
-    // Pair with SNIs while prioritizing port 443 and `www.chess.com` on IPv6
     let chess_sni = snis
         .iter()
         .find(|s| s.eq_ignore_ascii_case("www.chess.com"))
@@ -253,7 +268,6 @@ pub async fn build_candidate_pool(
             sni: primary_sni.clone(),
             source,
         });
-        // Also test the second SNI on port-443 anchors if pool is still below target
         if addr.port() == 443 && snis.len() > 1 && candidates.len() < count {
             let alt_sni = snis[(idx + 1) % snis.len()].clone();
             if alt_sni != primary_sni {
@@ -266,15 +280,82 @@ pub async fn build_candidate_pool(
         }
     }
 
-    // Keep priority items near the front, shuffle remainder
     let split_at = candidates.len().min(12);
     candidates[split_at..].shuffle(&mut rng);
     candidates.truncate(count.max(1));
     Ok(candidates)
 }
 
+/// Build a deduplicated WireGuard / AmneziaWG candidate pool across Cloudflare WARP CIDRs and ports.
+pub async fn build_wg_candidate_pool(
+    ip_family: IpFamily,
+    endpoints_file: Option<&Path>,
+    count: usize,
+) -> Result<Vec<Candidate>> {
+    let mut raw: Vec<(SocketAddr, &'static str)> = Vec::new();
+
+    if let Some(path) = endpoints_file {
+        let custom = load_endpoints_file(path)?;
+        for (ip, opt_port) in custom {
+            if !family_matches(ip, ip_family) {
+                continue;
+            }
+            raw.push((SocketAddr::new(ip, opt_port.unwrap_or(2408)), "file-wg"));
+        }
+    }
+
+    for ip in discover_dns_endpoints(ip_family).await {
+        raw.push((SocketAddr::new(ip, 2408), "dns-wg"));
+        raw.push((SocketAddr::new(ip, 946), "dns-wg"));
+    }
+
+    let mut rng = rand::thread_rng();
+
+    if matches!(ip_family, IpFamily::V4 | IpFamily::Dual) {
+        for &v4 in PRIORITY_WG_V4_ANCHORS {
+            raw.push((SocketAddr::new(IpAddr::V4(v4), 2408), "anchor-wg"));
+            raw.push((SocketAddr::new(IpAddr::V4(v4), 946), "anchor-wg"));
+            raw.push((SocketAddr::new(IpAddr::V4(v4), 1843), "anchor-wg"));
+            raw.push((SocketAddr::new(IpAddr::V4(v4), 500), "anchor-wg"));
+        }
+        let target = count.max(24);
+        for _ in 0..target {
+            let &(prefix, s, e) = WG_V4_PREFIXES.choose(&mut rng).unwrap();
+            let host = rng.gen_range(s..=e);
+            let ip = IpAddr::V4(Ipv4Addr::new(prefix[0], prefix[1], prefix[2], host));
+            let port = *WG_PORTS.choose(&mut rng).unwrap_or(&2408);
+            raw.push((SocketAddr::new(ip, port), "cidr-wg-v4"));
+        }
+    }
+
+    if matches!(ip_family, IpFamily::V6 | IpFamily::Dual) {
+        for net in [0x00d0u16, 0x00d1] {
+            for i in 1u16..=4 {
+                let ip = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, net, 0, 0, 0, 0, i));
+                raw.push((SocketAddr::new(ip, 2408), "anchor-wg-v6"));
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (addr, source) in raw {
+        if seen.insert(addr) {
+            out.push(Candidate {
+                addr,
+                sni: "wireguard".to_string(),
+                source,
+            });
+        }
+    }
+
+    let keep = out.len().min(10);
+    out[keep..].shuffle(&mut rng);
+    out.truncate(count.max(1));
+    Ok(out)
+}
+
 fn pick_weighted_port<R: Rng>(rng: &mut R) -> u16 {
-    // 60% port 443, 15% 8443, 25% spread across secondary MASQUE ports
     let roll: u8 = rng.gen_range(0..100);
     if roll < 60 {
         443
@@ -346,5 +427,14 @@ mod tests {
             .iter()
             .any(|c| c.addr == "[2606:4700:103::1]:443".parse::<SocketAddr>().unwrap()));
         assert_eq!(pool[0].sni, "www.chess.com");
+    }
+
+    #[tokio::test]
+    async fn wg_pool_yields_warp_endpoints() {
+        let wg_pool = build_wg_candidate_pool(IpFamily::V4, None, 16)
+            .await
+            .expect("wg pool");
+        assert!(!wg_pool.is_empty());
+        assert!(wg_pool.iter().all(|c| c.addr.is_ipv4()));
     }
 }

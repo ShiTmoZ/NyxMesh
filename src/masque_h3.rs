@@ -1,12 +1,15 @@
-use crate::cli::OpenerKind;
+use crate::cli::{NoiseProfile, OpenerKind, TlsProfile};
 use crate::identity::Identity;
 use crate::opener;
+use crate::quic_socket::ObfuscatedUdpSocket;
 use crate::tls::{
     build_masque_tls_config, decode_qpack_status, decode_varint, encode_connect_ip_qpack,
     encode_varint, ActiveTunnel,
 };
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
+use quinn::Runtime;
+use rustls::client::EchMode;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,11 +27,16 @@ const H3_SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 const H3_SETTING_H3_DATAGRAM: u64 = 0x33;
 const H3_SETTING_ENABLE_DATAGRAMS_DRAFT: u64 = 0x00ff_d277;
 
-/// Establish a MASQUE CONNECT-IP tunnel over HTTP/3 (QUIC/UDP) using an optional pre-handshake opener.
+/// Establish a MASQUE CONNECT-IP tunnel over HTTP/3 (QUIC/UDP) with opener, padding/noise socket, TLS profile & optional ECH.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_h3(
     target: SocketAddr,
     sni: &str,
     opener_mode: OpenerKind,
+    noise_profile: NoiseProfile,
+    quic_split_initial: bool,
+    tls_profile: TlsProfile,
+    ech_mode: Option<EchMode>,
     identity: &Identity,
     mtu: u16,
     timeout: Duration,
@@ -46,7 +54,7 @@ pub async fn connect_h3(
     // Send pre-handshake opener on the exact bound socket (same 5-tuple as QUIC)
     opener::send_opener(&udp_sock, target, opener_mode).await?;
 
-    let tls_cfg = build_masque_tls_config(identity, &[b"h3"])?;
+    let tls_cfg = build_masque_tls_config(identity, &[b"h3"], tls_profile, ech_mode)?;
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
         .context("failed to wrap rustls config for QUIC")?;
 
@@ -60,16 +68,27 @@ pub async fn connect_h3(
             .expect("valid idle timeout"),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.initial_mtu(mtu.max(1200));
+    if quic_split_initial {
+        transport.initial_mtu(1200);
+        transport.mtu_discovery_config(None);
+    } else {
+        transport.initial_mtu(mtu.max(1200));
+    }
     client_cfg.transport_config(Arc::new(transport));
 
-    let endpoint = quinn::Endpoint::new(
+    let runtime = Arc::new(quinn::TokioRuntime);
+    let wrapped_sock = runtime
+        .wrap_udp_socket(udp_sock)
+        .context("failed to wrap UDP socket for QUIC")?;
+    let obfs_sock = Arc::new(ObfuscatedUdpSocket::new(wrapped_sock, noise_profile));
+
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
-        udp_sock,
-        Arc::new(quinn::TokioRuntime),
+        obfs_sock,
+        runtime,
     )
-    .context("failed to initialize QUIC endpoint")?;
+    .context("failed to initialize obfuscated QUIC endpoint")?;
 
     let connecting = endpoint
         .connect_with(client_cfg, target, sni)
@@ -84,7 +103,6 @@ pub async fn connect_h3(
         warn!(target = %target, "peer did not advertise max_datagram_frame_size; datagram sends may fail");
     }
 
-    // 1. Open HTTP/3 unidirectional control + QPACK streams
     let mut ctrl_stream = tokio::time::timeout(timeout, conn.open_uni())
         .await
         .map_err(|_| anyhow!("open_uni control stream timeout"))??;
@@ -101,7 +119,6 @@ pub async fn connect_h3(
     encode_varint(H3_STREAM_QPACK_DECODER, &mut dec_hdr);
     qpack_dec.write_all(&dec_hdr).await?;
 
-    // 2. Open CONNECT-IP bidirectional request stream
     let (mut req_send, mut req_recv) = tokio::time::timeout(timeout, conn.open_bi())
         .await
         .map_err(|_| anyhow!("open_bi connect-ip stream timeout"))??;
@@ -116,7 +133,6 @@ pub async fn connect_h3(
     frame.extend_from_slice(&qpack_block);
     req_send.write_all(&frame).await?;
 
-    // 3. Read response HEADERS frame and verify HTTP 200
     let status = tokio::time::timeout(timeout, read_h3_response_status(&mut req_recv))
         .await
         .map_err(|_| anyhow!("connect-ip response timeout from {}", target))??;
@@ -135,6 +151,7 @@ pub async fn connect_h3(
         target = %target,
         sni,
         opener = %opener_mode,
+        split_initial = quic_split_initial,
         rtt_ms,
         quarter_stream_id,
         "MASQUE HTTP/3 CONNECT-IP 200 OK"
@@ -143,12 +160,11 @@ pub async fn connect_h3(
     let (tx_to_tunnel, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
     let (tx_in, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(512);
 
-    // Outbound pump: raw IP -> QUIC Datagram [varint(quarter_stream_id)][varint(0)][ip]
     let conn_out = conn.clone();
     let out_task = tokio::spawn(async move {
         let mut prefix = Vec::with_capacity(4);
         encode_varint(quarter_stream_id, &mut prefix);
-        encode_varint(0x00, &mut prefix); // context_id = 0
+        encode_varint(0x00, &mut prefix);
 
         while let Some(pkt) = rx_out.recv().await {
             let mut dgram = Vec::with_capacity(prefix.len() + pkt.len());
@@ -161,7 +177,6 @@ pub async fn connect_h3(
         }
     });
 
-    // Inbound pump: QUIC Datagram -> strip quarter_stream_id + context_id(0) -> raw IP
     let conn_in = conn.clone();
     let in_task = tokio::spawn(async move {
         loop {
@@ -192,7 +207,6 @@ pub async fn connect_h3(
         }
     });
 
-    // Keep H3 control, QPACK, and CONNECT-IP streams alive until shutdown
     let keepalive_task = tokio::spawn(async move {
         let _endpoint = endpoint;
         let _ctrl = ctrl_stream;

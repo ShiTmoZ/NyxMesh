@@ -1,50 +1,37 @@
-# NyxMesh
+# NyxMesh v2.0.0
 
-**NyxMesh** is an independent, clean-room **MASQUE (`CONNECT-IP`, RFC 9484)** tunneling engine written in Rust for resilient, upload-verified connectivity across restrictive networks and stateful DPI firewalls.
-
-Unlike traditional tunnels that rely solely on latency pings or initial handshake checks, NyxMesh performs **two-stage upload-aware gateway hunting**, **pre-handshake UDP flow opening** (`STUN` / `QUIC v2`), **TLS `ClientHello` fragmentation**, and **automatic HTTP/3 ↔ HTTP/2 failover** inside a zero-leak userspace TCP/IP stack (`smoltcp`).
+**NyxMesh** is an independent, clean-room **MASQUE (`CONNECT-IP`, RFC 9484) & WireGuard/AmneziaWG** tunneling engine written in Rust for resilient, upload-verified connectivity across restrictive networks and stateful DPI firewalls.
 
 ---
 
 ## Key Capabilities
 
-- **Dual MASQUE Transports (`HTTP/3` + `HTTP/2`)**:
-  - **MASQUE-H3 (QUIC / UDP)** with QUIC Datagrams (RFC 9297 / 9484) and pre-handshake flow openers on the exact same UDP 5-tuple (`stun`, `quic-v2`, `auto`, `noise`, `off`).
-  - **MASQUE-H2 (TCP / TLS)** with HTTP/2 `CONNECT-IP` Capsules and stateful **`ClientHello` fragmentation** (configurable byte chunk range & randomized millisecond jitter delays).
-  - **`--transport auto` fallback**: Automatically switches from HTTP/3+STUN to HTTP/2+Fragmentation if no upload-clean H3 gateways are reachable on the current ISP.
-- **Dynamic Multi-Source Gateway Pool**:
-  - Combines Cloudflare Anycast IPv4/IPv6 CIDR pools (`162.159.196.0/22`, `2606:4700:103::/48`, `2606:4700:104::/48`), prioritized edge anchors (`162.159.198.2`, `162.159.199.1`, `162.159.199.2`, `162.159.198.1`, `2606:4700:103::1`, `2606:4700:103::2`), live DNS discovery (`consumer-masque.cloudflareclient.com`, `engage.cloudflareclient.com`), and optional `--endpoints-file` lists across all 7 MASQUE ports (`443, 8443, 4500, 500, 1701, 4443, 8095`).
-  - Prioritizes port `443` and rotates outer SNIs (`chatgpt.com`, `www.chess.com`, `grok.com`, `github.com`, `speedtest.net`, `npmjs.com`, or custom `--sni`), automatically preferring `www.chess.com` on IPv6.
-- **Upload-Aware Gateway Hunter (`nyxmesh hunt`)**:
-  - Filters out packet-cut or upload-throttled edges by executing a real in-tunnel `/cdn-cgi/trace` verification **plus** a configurable HTTPS upload burst (`--hunt-verify-kb`, default `512 KB`), ranking gateways by upload survival, throughput, and RTT.
-- **Zero-VPN Anti-DPI Registration**:
-  - Automatically registers and persists P-256 `secp256r1` mTLS MASQUE credentials (`nyxmesh-identity.toml`). If direct HTTPS to `api.cloudflareclient.com` is interrupted by SNI filtering, NyxMesh automatically retries registration using fragmented `TLS ClientHello` chunks (`3–8` bytes) with alternate SNIs and direct edge IPs (optional `--reg-proxy` is also supported).
-- **Userspace Netstack & Zero-Leak DNS**:
-  - Powered by `smoltcp` (`Medium::Ip`, 256 KB per-socket TCP buffers) with in-tunnel UDP DNS resolution (`1.1.1.1:53` / `1.0.0.1:53`), exposing concurrent **SOCKS5** (`127.0.0.1:1080`) and **HTTP CONNECT** (`127.0.0.1:8080`) proxies.
-- **Native Windows System Proxy Integration (`--sysproxy`)**:
-  - Automatically configures WinINET proxy settings with `localhost`, RFC1918 LAN ranges, and `*.ir` bypassed, and cleanly restores prior settings via RAII on `Ctrl+C`.
-- **Clash/Mihomo YAML Export**:
-  - Exports verified gateways, SEC1 P-256 private key, and IPv4/IPv6 addresses cleanly via `nyxmesh export-clash`.
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Apps["Local Apps / Browser"] -->|SOCKS5 :1080 / HTTP :8080| Proxy["Local Proxy Server"]
-    Proxy -->|"TCP + In-Tunnel DNS (1.1.1.1:53)"| Stack["Userspace Netstack (smoltcp)"]
-    Stack <-->|"Raw IPv4 / IPv6 Packets"| Transport{"MASQUE Transport"}
-    Transport -->|"H3: QUIC Datagrams + STUN/v2 Opener"| Edge["Cloudflare Edge"]
-    Transport -->|"H2: TLS Fragmentation + Capsules"| Edge
-    Hunter["Upload-Aware Hunter"] -->|"Trace + Upload Burst Filter"| Transport
-```
+- **5-Tier Adaptive Transport Cascade (`--transport auto`)**:
+  1. **MASQUE-H3 + STUN Opener + QUIC Padding (`--noize firewall`)**
+  2. **MASQUE-H3 + QUIC v2 Opener + Split Initial (`--quic-split-initial --noize gfw`)**
+  3. **MASQUE-H2 + TLS Record-Layer Split + ClientHello Fragmentation**
+  4. **MASQUE-H2 + Fake-TTL TCP Desync + TLS Record-Split**
+  5. **AmneziaWG / WireGuard (`--transport wg|awg`)** with junk openers, custom `S1/S2/H1..H4` headers, and WARP `reserved` `client_id`
+- **Next-Gen TLS & QUIC Evasion**:
+  - **Native RFC 9460 ECH (`--ech auto|<b64>`) & ECH GREASE (`--ech-grease`)**: Pure-Rust RFC 9180 HPKE (`DHKEM(X25519, HKDF-SHA256)` + `AES-128-GCM` / `ChaCha20Poly1305`) fetching `HTTPS` (TYPE `65`) records over UDP DNS or DoH.
+  - **Browser TLS Profiles (`--tls-profile chrome|firefox|safari`)**: Mimics cipher suite & key-exchange ordering.
+  - **TLS Record-Layer Splitting (`--tls-record-split`) + TCP Chunk Fragmentation (`--fragment`)**: Splits `ClientHello` across multiple valid `0x16` TLS records and randomized TCP segments (`8–16` bytes, `2–10ms` jitter).
+  - **TCP Desync (`--desync fake-ttl|split-sni|zero-copy`)**: Sends TTL-limited decoy `ClientHello` packets (`--fake-ttl 3 --fake-sni chatgpt.com`) before the real handshake.
+  - **Obfuscated QUIC UDP Socket (`--noize off|light|firewall|gfw|aggressive`)**: Randomizes QUIC Initial `PADDING` (`1220–1340` bytes) and injects mid-flow decoy datagrams.
+- **Zero-VPN Anti-DPI WARP Registration (`api.devices.cloudflare.com` primary)**:
+  - Registers dual MASQUE (`secp256r1` mTLS) + WireGuard (`X25519` + `client_id`) identities cleanly without an external VPN using Record-Split + Fragmented TLS + Fake-TTL fallback (or `--reg-proxy` / `--import-identity`).
+- **Multi-Source Pool & Upload-Aware Gateway Hunter (`nyxmesh hunt`)**:
+  - Combines MASQUE & WireGuard CIDR pools (`162.159.192.0/21`, `188.114.96.0/22`, `2606:4700:103::/48`, `104::/48`), prioritized edge anchors, DNS discovery, `--endpoints-file`, and all MASQUE/WG ports, rejecting packet-cut edges via real upload verification.
+- **Userspace `smoltcp` Netstack + Optional Windows `Wintun` TUN (`--tun`)**:
+  - Exposes zero-leak SOCKS5 (`127.0.0.1:1080`), HTTP CONNECT (`127.0.0.1:8080`), Windows System Proxy (`--sysproxy` with `*.ir` bypass), or full-system Layer-3 TUN (`--tun` with `wintun.dll`).
+- **Multi-Platform Exporters & VPS Generator**:
+  - `nyxmesh export-clash` (Clash/Mihomo YAML)
+  - `nyxmesh export-ios` (Sing-box SFI JSON + share links for Streisand / V2Box / Shadowrocket)
+  - `nyxmesh server-gen` (standalone Xray VLESS+REALITY / XHTTP + Sing-box Hysteria2 / TUIC v5 bundles)
 
 ---
 
 ## Build from Source
-
-Requires Rust `1.75+` (`rustc` and `cargo`):
 
 ```bash
 git clone https://github.com/ShiTmoZ/NyxMesh.git
@@ -52,62 +39,45 @@ cd NyxMesh
 cargo build --release
 ```
 
-Binary output: `target/release/nyxmesh` (or `target\release\nyxmesh.exe` on Windows).
-
 ---
 
 ## Quick Usage
 
-### 1. Hunt & Benchmark Working Gateways
-Discover gateways across multi-source pools and filter out packet-cut endpoints:
 ```bash
-nyxmesh hunt --transport auto --opener stun --ip v4
-```
+# 1. Hunt working upload-verified gateways across H3, H2, and AWG/WG
+nyxmesh hunt --transport auto -v
 
-### 2. Run Tunnel + Local Proxies + Windows System Proxy
-Start the engine, automatically hunt or reuse cached verified gateways, expose SOCKS5 (`:1080`) & HTTP (`:8080`), and enable Windows System Proxy (`*.ir` bypassed):
-```bash
+# 2. Run tunnel + SOCKS5/HTTP + Windows System Proxy (*.ir bypassed)
 nyxmesh run --sysproxy
-```
 
-Force HTTP/2 with TLS ClientHello fragmentation on networks blocking UDP/QUIC:
-```bash
-nyxmesh run --transport h2 --fragment --fragment-size 8-16 --fragment-delay 2-10 --sni chatgpt.com,grok.com --sysproxy
-```
+# 3. Full-system Layer-3 TUN (requires Administrator + wintun.dll beside nyxmesh.exe)
+nyxmesh run --tun
 
-Force IPv6 dual-stack hunting:
-```bash
-nyxmesh run --ip v6 --transport h2 --sni www.chess.com
-```
+# 4. Run with native ECH + TLS Record-Split + Fake-TTL Desync over HTTP/2
+nyxmesh run --transport h2 --tls-record-split --fragment --desync fake-ttl --ech auto --sysproxy
 
-### 3. Verify Real Upload Throughput (12 MiB Anti-Packet-Cut Check)
-```bash
-# Test against an already-running tunnel
+# 5. Force AmneziaWG / WireGuard over UDP
+nyxmesh run --transport awg --noize gfw --sysproxy
+
+# 6. Verify full 12 MiB upload throughput (anti-packet-cut check)
 nyxmesh speedtest --socks 127.0.0.1:1080 --size-mb 12
 
-# Or spin up a standalone test tunnel
-nyxmesh speedtest --size-mb 12
-```
-
-### 4. Export Clean Clash / Mihomo YAML Profile
-```bash
-nyxmesh export-clash --output nyxmesh-clash.yaml
+# 7. Export iOS Sing-box SFI config or generate standalone VPS configs
+nyxmesh export-ios --protocol warp-wg --format singbox --output nyxmesh-ios.json
+nyxmesh server-gen --server YOUR_VPS_IP --sni www.microsoft.com
 ```
 
 ---
 
-## راهنمای سریع فارسی
+## راهنمای سریع فارسی (نسخه ۲.۰.۰)
 
-**NyxMesh** یک موتور مستقل و متن‌باز به زبان Rust برای اتصال امن از طریق پروتکل **MASQUE (`HTTP/3` و `HTTP/2`)** است که به‌طور اختصاصی برای عبور از محدودیت‌های SNI و قطع شدن آپلود (Packet-Cut) طراحی شده است:
+**NyxMesh v2.0.0** علاوه بر `MASQUE H3/H2`، اکنون تمام تکنیک‌های نسل بعدی ضد-DPI و پشتیبانی از **WireGuard / AmneziaWG**، **ECH واقعی (RFC 9460)**، **Fake-TTL Desync**، **تقسیم ریکورد TLS**، **اینترفیس `--tun` (Wintun)** و **خروجی بومی آیفون (`export-ios` و `server-gen`)** را در یک فایل واحد دارد:
 
-1. **ثبت‌نام خودکار بدون نیاز به VPN**: در اولین اجرا به‌صورت خودکار اکانت WARP MASQUE را ثبت می‌کند؛ اگر فایروال مانع ارتباط مستقیم با `api.cloudflareclient.com` شود، خودکار از `TLS Fragmentation` به‌همراه SNI جایگزین (`consumer-masque.cloudflareclient.com`) و IPهای مستقیم استفاده می‌کند (و در صورت نیاز گزینه اختیاری `--reg-proxy` هم وجود دارد).
-2. **شکار هوشمند گیت‌وی (`hunt`)**: علاوه بر پینگ و هندشیک اولیه روی IPهای اولویت‌دار (`162.159.198.2`، `162.159.199.1`، `162.159.199.2`، `2606:4700:103::1..2`) و هر ۷ پورت (`443, 8443, 4500, 500, 1701, 4443, 8095`)، یک تست آپلود واقعی انجام می‌دهد تا گیت‌وی‌هایی که بعد از چند کیلوبایت قطع می‌شوند به‌طور خودکار حذف شوند.
-3. **اجرای مستقیم در ویندوز (`run --sysproxy`)**: پروکسی محلی SOCKS5 (`127.0.0.1:1080`) و HTTP (`127.0.0.1:8080`) را بالا می‌آورد، پروکسی سیستم ویندوز را با بایپس دامنه‌های `.ir` فعال می‌کند و با `Ctrl+C` همه چیز را به حالت قبل برمی‌گرداند.
-4. **پشتیبانی از هر دو حالت شبکه**:
-   - حالت پیش‌فرض (`--transport auto`): ابتدا `HTTP/3 + STUN Opener` را تست می‌کند و در صورت عدم موفقیت خودکار به `HTTP/2 + Fragmentation` سوییچ می‌کند.
-5. **تست واقعی ۱۲ مگابایت آپلود**:
+1. **ثبت‌نام خودکار بدون VPN (`api.devices.cloudflare.com`)**: ابتدا روی دامنه اصلی دستگاه‌ها و سپس با زنجیره `Record-Split + Fragment + Fake-TTL` روی IPهای مستقیم کلودفلر ثبت‌نام می‌کند.
+2. **شکار هوشمند ۵-لایه (`hunt`)**: به‌ترتیب `H3+STUN` → `H3+QUICv2+SplitInitial` → `H2+RecordSplit+Fragment` → `H2+FakeTTL-Desync` → `AmneziaWG/WG` را با تست آپلود واقعی بررسی می‌کند.
+3. **اجرا در ویندوز**:
    ```powershell
-   .\nyxmesh.exe hunt
+   .\nyxmesh.exe hunt -v
    .\nyxmesh.exe run --sysproxy
    .\nyxmesh.exe speedtest --socks 127.0.0.1:1080 --size-mb 12
    ```

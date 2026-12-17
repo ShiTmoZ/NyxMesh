@@ -1,14 +1,18 @@
+use crate::cli::TlsProfile;
 use crate::identity::Identity;
 use anyhow::{Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring;
+use rustls::client::EchMode;
+use rustls::crypto::{ring, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// Shared bidirectional raw-IP packet tunnel handle produced by HTTP/3 or HTTP/2 transports.
+/// Shared bidirectional raw-IP packet tunnel handle produced by HTTP/3, HTTP/2, or WireGuard/AWG.
 pub struct ActiveTunnel {
     pub tx_to_tunnel: mpsc::Sender<Vec<u8>>,
     pub rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
@@ -72,8 +76,64 @@ struct EdgeSniVerifier {
 }
 
 #[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
+fn ring_provider() -> CryptoProvider {
     ring::default_provider()
+}
+
+pub fn provider_for_profile(profile: TlsProfile) -> Arc<CryptoProvider> {
+    let mut provider = ring_provider();
+    match profile {
+        TlsProfile::Default => {}
+        TlsProfile::Chrome => {
+            provider.cipher_suites = vec![
+                ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ];
+            provider.kx_groups = vec![
+                ring::kx_group::X25519,
+                ring::kx_group::SECP256R1,
+                ring::kx_group::SECP384R1,
+            ];
+        }
+        TlsProfile::Firefox => {
+            provider.cipher_suites = vec![
+                ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ];
+            provider.kx_groups = vec![
+                ring::kx_group::X25519,
+                ring::kx_group::SECP256R1,
+                ring::kx_group::SECP384R1,
+            ];
+        }
+        TlsProfile::Safari => {
+            provider.cipher_suites = vec![
+                ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            ];
+            provider.kx_groups = vec![
+                ring::kx_group::X25519,
+                ring::kx_group::SECP256R1,
+                ring::kx_group::SECP384R1,
+            ];
+        }
+    }
+    Arc::new(provider)
 }
 
 impl EdgeSniVerifier {
@@ -132,20 +192,63 @@ impl ServerCertVerifier for EdgeSniVerifier {
     }
 }
 
-/// Build rustls `ClientConfig` with MASQUE mTLS client certificate and SNI override support.
-pub fn build_masque_tls_config(identity: &Identity, alpn: &[&[u8]]) -> Result<ClientConfig> {
+/// Build rustls `ClientConfig` with MASQUE mTLS client cert, browser TLS profile, and optional ECH.
+pub fn build_masque_tls_config(
+    identity: &Identity,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    ech_mode: Option<EchMode>,
+) -> Result<ClientConfig> {
     let (certs, key) = identity.rustls_client_auth()?;
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
-        .with_safe_default_protocol_versions()
-        .context("failed to select TLS protocol versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
-        .with_client_auth_cert(certs, key)
-        .context("failed to attach P-256 MASQUE mTLS client certificate")?;
+    let provider = provider_for_profile(profile);
+
+    let mut cfg = if let Some(ech) = ech_mode {
+        ClientConfig::builder_with_provider(provider)
+            .with_ech(ech)
+            .context("failed to configure ECH on MASQUE TLS client")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_client_auth_cert(certs, key)
+            .context("failed to attach P-256 MASQUE mTLS client certificate")?
+    } else {
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("failed to select TLS protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_client_auth_cert(certs, key)
+            .context("failed to attach P-256 MASQUE mTLS client certificate")?
+    };
 
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     cfg.enable_early_data = false;
     Ok(cfg)
+}
+
+/// Build TLS config without client certificate allowing SNI override for anti-DPI HTTP/1.1 registration.
+pub fn build_registration_tls_config(
+    profile: TlsProfile,
+    ech_mode: Option<EchMode>,
+) -> Result<Arc<ClientConfig>> {
+    let provider = provider_for_profile(profile);
+    let mut cfg = if let Some(ech) = ech_mode {
+        ClientConfig::builder_with_provider(provider)
+            .with_ech(ech)
+            .context("failed to configure ECH on registration TLS client")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_no_client_auth()
+    } else {
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("failed to select TLS protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.enable_early_data = false;
+    Ok(Arc::new(cfg))
 }
 
 /// Build standard WebPKI-verified TLS config for in-tunnel HTTPS verification.
@@ -159,19 +262,6 @@ pub fn build_webpki_tls_config() -> Result<Arc<ClientConfig>> {
         .with_root_certificates(root_store)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(cfg))
-}
-
-/// Build TLS config without client certificate allowing SNI override for anti-DPI HTTP/1.1 registration.
-pub fn build_registration_tls_config() -> Result<Arc<ClientConfig>> {
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
-        .with_safe_default_protocol_versions()
-        .context("failed to select TLS protocol versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(EdgeSniVerifier::new()))
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    cfg.enable_early_data = false;
     Ok(Arc::new(cfg))
 }
 
@@ -207,17 +297,16 @@ pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 
 /// Encode an RFC 9297 DATAGRAM capsule (`type=0x00`, `context_id=0x00`) wrapping an IP packet.
 pub fn encode_datagram_capsule(ip_packet: &[u8]) -> Vec<u8> {
-    let payload_len = 1 + ip_packet.len(); // context_id=0x00 (1 byte varint) + packet
+    let payload_len = 1 + ip_packet.len();
     let mut out = Vec::with_capacity(4 + payload_len);
-    encode_varint(0x00, &mut out); // Capsule Type: DATAGRAM
+    encode_varint(0x00, &mut out);
     encode_varint(payload_len as u64, &mut out);
-    encode_varint(0x00, &mut out); // Context ID: 0
+    encode_varint(0x00, &mut out);
     out.extend_from_slice(ip_packet);
     out
 }
 
 /// Attempt to consume one RFC 9297 capsule from `buf`.
-/// Returns `Ok(Some((capsule_type, payload, consumed)))`, or `Ok(None)` if incomplete.
 pub fn decode_capsule(buf: &[u8]) -> Result<Option<(u64, &[u8], usize)>> {
     let Some((cap_type, t_len)) = decode_varint(buf) else {
         return Ok(None);
@@ -236,19 +325,12 @@ pub fn decode_capsule(buf: &[u8]) -> Result<Option<(u64, &[u8], usize)>> {
 /// Encode QPACK static-table header block for HTTP/3 Extended `CONNECT` (`connect-ip`).
 pub fn encode_connect_ip_qpack() -> Vec<u8> {
     let mut block = Vec::with_capacity(96);
-    // Required Insert Count = 0, Delta Base = 0
     block.push(0x00);
     block.push(0x00);
-
-    // RFC 9204 Appendix A static indexed lines:
-    // 15 => :method CONNECT (0xC0 | 15 = 0xCF)
     block.push(0xCF);
-    // 23 => :scheme https (0xC0 | 23 = 0xD7)
     block.push(0xD7);
-    // 1 => :path / (0xC0 | 1 = 0xC1)
     block.push(0xC1);
 
-    // Literal field lines with literal names (RFC 9204 §4.5.6: 001 N=0 H=0 NameLen(3+))
     push_qpack_literal(&mut block, b":authority", b"cloudflareaccess.com");
     push_qpack_literal(&mut block, b":protocol", b"connect-ip");
     push_qpack_literal(&mut block, b"capsule-protocol", b"?1");
@@ -271,10 +353,8 @@ fn push_qpack_prefix_int(out: &mut Vec<u8>, first_byte_mask: u8, prefix_bits: u8
 }
 
 fn push_qpack_literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    // 0b0010_0000 = 0x20, N=0, H=0, 3-bit prefix
     push_qpack_prefix_int(out, 0x20, 3, name.len());
     out.extend_from_slice(name);
-    // H=0, 7-bit prefix
     push_qpack_prefix_int(out, 0x00, 7, value.len());
     out.extend_from_slice(value);
 }
@@ -302,12 +382,11 @@ fn read_qpack_prefix_int(buf: &[u8], prefix_bits: u8) -> Option<(usize, usize)> 
     }
 }
 
-/// Extract HTTP `:status` code from a QPACK response header block (supports static index & plain literals).
+/// Extract HTTP `:status` code from a QPACK response header block.
 pub fn decode_qpack_status(block: &[u8]) -> Option<u16> {
     if block.len() < 2 {
         return None;
     }
-    // Skip Required Insert Count & Delta Base prefix integers
     let (_, c1) = read_qpack_prefix_int(block, 8)?;
     let (_, c2) = read_qpack_prefix_int(block.get(c1..)?, 7)?;
     let mut pos = c1 + c2;
@@ -315,7 +394,6 @@ pub fn decode_qpack_status(block: &[u8]) -> Option<u16> {
     while pos < block.len() {
         let b = block[pos];
         if b & 0x80 != 0 {
-            // Indexed Field Line: 1 | T | Index(6+)
             let static_table = (b & 0x40) != 0;
             let (idx, used) = read_qpack_prefix_int(&block[pos..], 6)?;
             pos += used;
@@ -325,7 +403,6 @@ pub fn decode_qpack_status(block: &[u8]) -> Option<u16> {
                 }
             }
         } else if b & 0x40 != 0 {
-            // Literal Field Line With Name Reference: 01 | N | T | NameIndex(4+)
             let static_table = (b & 0x10) != 0;
             let (name_idx, used) = read_qpack_prefix_int(&block[pos..], 4)?;
             pos += used;
@@ -340,7 +417,6 @@ pub fn decode_qpack_status(block: &[u8]) -> Option<u16> {
                 }
             }
         } else if b & 0x20 != 0 {
-            // Literal Field Line With Literal Name: 001 | N | H | NameLen(3+)
             let name_huff = (b & 0x08) != 0;
             let (nlen, nused) = read_qpack_prefix_int(&block[pos..], 3)?;
             pos += nused;
@@ -357,11 +433,9 @@ pub fn decode_qpack_status(block: &[u8]) -> Option<u16> {
                 }
             }
         } else if b & 0x10 != 0 {
-            // Indexed Field Line With Post-Base Index (4+)
             let (_, used) = read_qpack_prefix_int(&block[pos..], 4)?;
             pos += used;
         } else {
-            // Literal Field Line With Post-Base Name Reference (3+)
             let (_, used) = read_qpack_prefix_int(&block[pos..], 3)?;
             pos += used;
             let (vlen, vused) = read_qpack_prefix_int(block.get(pos..)?, 7)?;
@@ -433,11 +507,8 @@ mod tests {
         assert_eq!(&req[0..5], &[0x00, 0x00, 0xCF, 0xD7, 0xC1]);
         assert!(req.windows(b"connect-ip".len()).any(|w| w == b"connect-ip"));
 
-        // Static indexed :status 200 -> [0x00, 0x00, 0xD9]
         assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xD9]), Some(200));
-        // Static indexed :status 403 -> idx 68 => 0xC0 | 63 (=0xFF), 68 - 63 = 5
         assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xFF, 0x05]), Some(403));
-        // Literal :status 200
         let mut lit = vec![0x00, 0x00];
         push_qpack_literal(&mut lit, b":status", b"200");
         assert_eq!(decode_qpack_status(&lit), Some(200));
