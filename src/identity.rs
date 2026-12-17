@@ -4,11 +4,11 @@ use crate::fragment::{FragmentConfig, FragmentingStream};
 use crate::tls::build_registration_tls_config;
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use p256::SecretKey;
 use rand::rngs::OsRng;
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{date_time_ymd, CertificateParams, DistinguishedName, KeyPair, SerialNumber};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -32,6 +32,7 @@ pub const DEFAULT_WG_PEER_PUBLIC_B64: &str =
 const PRIMARY_WARP_API_HOST: &str = "api.devices.cloudflare.com";
 const FALLBACK_WARP_API_HOST: &str = "api.cloudflareclient.com";
 const WARP_REG_PATH: &str = "/v0a2158/reg";
+const WARP_MASQUE_PATCH_PATH: &str = "/v0a4480/reg";
 
 #[derive(Debug, Clone, Default)]
 pub struct RegOverrides {
@@ -52,6 +53,12 @@ pub struct Identity {
     pub p256_public_spki_b64: String,
     pub peer_public_key_b64: String,
     #[serde(default)]
+    pub wg_device_id: String,
+    #[serde(default)]
+    pub wg_ipv4: String,
+    #[serde(default)]
+    pub wg_ipv6: String,
+    #[serde(default)]
     pub wg_private_key_b64: String,
     #[serde(default = "default_wg_peer_key")]
     pub wg_peer_public_key_b64: String,
@@ -62,6 +69,22 @@ pub struct Identity {
 
 fn default_wg_peer_key() -> String {
     DEFAULT_WG_PEER_PUBLIC_B64.to_string()
+}
+
+fn build_short_lived_empty_dn_cert(key_pem: &str) -> Result<String> {
+    let key_pair = KeyPair::from_pem(key_pem).context("rcgen KeyPair::from_pem failed")?;
+    let now = Utc::now();
+    let start = now - chrono::Duration::days(1);
+    let end = now + chrono::Duration::days(365);
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    params.serial_number = Some(SerialNumber::from(0u64));
+    params.not_before = date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
+    params.not_after = date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
+    let cert = params
+        .self_signed(&key_pair)
+        .context("rcgen self-signed certificate generation failed")?;
+    Ok(cert.pem())
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,16 +164,17 @@ impl Identity {
         Ok(id)
     }
 
-    /// Register a new WARP device (X25519 WireGuard + P-256 MASQUE mTLS) without requiring an external VPN.
+    /// Register a new dual WARP identity (dedicated P-256 MASQUE device + dedicated X25519 WireGuard device) without requiring an external VPN.
     pub async fn register_new(overrides: &RegOverrides) -> Result<Self> {
-        let wg_secret = X25519Secret::random_from_rng(OsRng);
-        let wg_pub = X25519Public::from(&wg_secret);
-        let wg_private_key_b64 = BASE64.encode(wg_secret.to_bytes());
-        let wg_pub_b64 = BASE64.encode(wg_pub.as_bytes());
+        let mut working_route: Option<RouteCandidate> = None;
+
+        // 1. Register primary MASQUE device and enroll P-256 key.
+        let throwaway_secret = X25519Secret::random_from_rng(OsRng);
+        let throwaway_pub = X25519Public::from(&throwaway_secret);
         let install_id = random_alnum(22);
 
         let reg_body = serde_json::json!({
-            "key": wg_pub_b64,
+            "key": BASE64.encode(throwaway_pub.as_bytes()),
             "install_id": install_id,
             "fcm_token": format!("{}:APA91b{}", install_id, random_alnum(48)),
             "tos": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -161,7 +185,6 @@ impl Identity {
         })
         .to_string();
 
-        let mut working_route: Option<RouteCandidate> = None;
         let reg_text = warp_api_json_request(
             "POST",
             WARP_REG_PATH,
@@ -176,6 +199,19 @@ impl Identity {
         let reg: RegResponse =
             serde_json::from_str(&reg_text).context("unexpected WARP registration JSON")?;
 
+        let enable_path = format!("{}/{}", WARP_REG_PATH, reg.id);
+        let enable_body = serde_json::json!({ "warp_enabled": true }).to_string();
+        warp_api_json_request(
+            "PATCH",
+            &enable_path,
+            Some(&reg.token),
+            &enable_body,
+            overrides,
+            &mut working_route,
+        )
+        .await
+        .context("MASQUE warp_enabled PATCH failed")?;
+
         let p256_secret = SecretKey::random(&mut OsRng);
         let key_pem = p256_secret
             .to_pkcs8_pem(LineEnding::LF)
@@ -186,20 +222,13 @@ impl Identity {
             .to_public_key_der()
             .context("failed to encode P-256 SPKI DER")?;
         let p256_public_spki_b64 = BASE64.encode(spki_der.as_bytes());
+        let cert_pem = build_short_lived_empty_dn_cert(&key_pem)?;
 
-        let key_pair = KeyPair::from_pem(&key_pem).context("rcgen KeyPair::from_pem failed")?;
-        let params = CertificateParams::default();
-        let cert = params
-            .self_signed(&key_pair)
-            .context("rcgen self-signed certificate generation failed")?;
-        let cert_pem = cert.pem();
-
-        let patch_path = format!("{}/{}", WARP_REG_PATH, reg.id);
+        let patch_path = format!("{}/{}", WARP_MASQUE_PATCH_PATH, reg.id);
         let patch_body = serde_json::json!({
             "key": p256_public_spki_b64,
             "key_type": "secp256r1",
-            "tunnel_type": "masque",
-            "warp_enabled": true
+            "tunnel_type": "masque"
         })
         .to_string();
 
@@ -232,7 +261,71 @@ impl Identity {
             .next()
             .unwrap_or("2606:4700:110::2")
             .to_string();
-        let wg_peer_public_key_b64 = reg
+
+        // 2. Register dedicated X25519 WireGuard/AWG device so MASQUE PATCH never invalidates WG auth.
+        let wg_secret = X25519Secret::random_from_rng(OsRng);
+        let wg_pub = X25519Public::from(&wg_secret);
+        let wg_private_key_b64 = BASE64.encode(wg_secret.to_bytes());
+        let wg_pub_b64 = BASE64.encode(wg_pub.as_bytes());
+        let wg_install_id = random_alnum(22);
+
+        let wg_reg_body = serde_json::json!({
+            "key": wg_pub_b64,
+            "install_id": wg_install_id,
+            "fcm_token": format!("{}:APA91b{}", wg_install_id, random_alnum(48)),
+            "tos": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "model": "PC",
+            "serial_number": random_alnum(12),
+            "locale": "en_US",
+            "type": "Android"
+        })
+        .to_string();
+
+        let wg_reg_text = warp_api_json_request(
+            "POST",
+            WARP_REG_PATH,
+            None,
+            &wg_reg_body,
+            overrides,
+            &mut working_route,
+        )
+        .await
+        .context("WireGuard WARP registration POST failed")?;
+
+        let wg_reg: RegResponse = serde_json::from_str(&wg_reg_text)
+            .context("unexpected WireGuard WARP registration JSON")?;
+
+        let wg_enable_path = format!("{}/{}", WARP_REG_PATH, wg_reg.id);
+        warp_api_json_request(
+            "PATCH",
+            &wg_enable_path,
+            Some(&wg_reg.token),
+            &enable_body,
+            overrides,
+            &mut working_route,
+        )
+        .await
+        .context("WireGuard warp_enabled PATCH failed")?;
+
+        let wg_ipv4 = wg_reg
+            .config
+            .interface
+            .addresses
+            .v4
+            .split('/')
+            .next()
+            .unwrap_or("172.16.0.2")
+            .to_string();
+        let wg_ipv6 = wg_reg
+            .config
+            .interface
+            .addresses
+            .v6
+            .split('/')
+            .next()
+            .unwrap_or("2606:4700:110::2")
+            .to_string();
+        let wg_peer_public_key_b64 = wg_reg
             .config
             .peers
             .first()
@@ -249,9 +342,12 @@ impl Identity {
             cert_pem,
             p256_public_spki_b64,
             peer_public_key_b64: DEFAULT_MASQUE_PEER_SPKI_B64.to_string(),
+            wg_device_id: wg_reg.id,
+            wg_ipv4,
+            wg_ipv6,
             wg_private_key_b64,
             wg_peer_public_key_b64,
-            client_id_b64: reg.config.client_id,
+            client_id_b64: wg_reg.config.client_id,
             created_at: Utc::now().to_rfc3339(),
         })
     }
@@ -268,7 +364,9 @@ impl Identity {
     pub fn rustls_client_auth(
         &self,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-        let cert_der = decode_pem_block(&self.cert_pem, "CERTIFICATE")?;
+        let cert_pem = build_short_lived_empty_dn_cert(&self.key_pem)
+            .unwrap_or_else(|_| self.cert_pem.clone());
+        let cert_der = decode_pem_block(&cert_pem, "CERTIFICATE")?;
         let key_der = decode_pem_block(&self.key_pem, "PRIVATE KEY")?;
         Ok((
             vec![CertificateDer::from(cert_der)],
@@ -283,17 +381,19 @@ impl Identity {
         let key_pem = p256_secret.to_pkcs8_pem(LineEnding::LF)?.to_string();
         let spki_der = p256_secret.public_key().to_public_key_der()?;
         let p256_public_spki_b64 = BASE64.encode(spki_der.as_bytes());
-        let key_pair = KeyPair::from_pem(&key_pem)?;
-        let cert = CertificateParams::default().self_signed(&key_pair)?;
+        let cert_pem = build_short_lived_empty_dn_cert(&key_pem)?;
         Ok(Self {
             device_id: "00000000-0000-0000-0000-000000000000".into(),
             access_token: "test-token".into(),
             ipv4: "172.16.0.2".into(),
             ipv6: "2606:4700:110:8000::2".into(),
             key_pem,
-            cert_pem: cert.pem(),
+            cert_pem,
             p256_public_spki_b64,
             peer_public_key_b64: DEFAULT_MASQUE_PEER_SPKI_B64.into(),
+            wg_device_id: "00000000-0000-0000-0000-000000000001".into(),
+            wg_ipv4: "172.16.0.2".into(),
+            wg_ipv6: "2606:4700:110:8000::2".into(),
             wg_private_key_b64: BASE64.encode(wg_secret.to_bytes()),
             wg_peer_public_key_b64: DEFAULT_WG_PEER_PUBLIC_B64.into(),
             client_id_b64: "AAAA".into(),

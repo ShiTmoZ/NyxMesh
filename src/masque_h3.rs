@@ -25,6 +25,7 @@ const H3_FRAME_SETTINGS: u64 = 0x04;
 
 const H3_SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 const H3_SETTING_H3_DATAGRAM: u64 = 0x33;
+const H3_SETTING_H3_DATAGRAM_00: u64 = 0x0276;
 const H3_SETTING_ENABLE_DATAGRAMS_DRAFT: u64 = 0x00ff_d277;
 
 /// Establish a MASQUE CONNECT-IP tunnel over HTTP/3 (QUIC/UDP) with opener, padding/noise socket, TLS profile & optional ECH.
@@ -237,6 +238,8 @@ fn build_h3_control_settings() -> Vec<u8> {
     encode_varint(H3_SETTING_ENABLE_CONNECT_PROTOCOL, &mut settings);
     encode_varint(1, &mut settings);
     encode_varint(H3_SETTING_H3_DATAGRAM, &mut settings);
+    encode_varint(1, &mut settings);
+    encode_varint(H3_SETTING_H3_DATAGRAM_00, &mut settings);
     encode_varint(1, &mut settings);
     encode_varint(H3_SETTING_ENABLE_DATAGRAMS_DRAFT, &mut settings);
     encode_varint(1, &mut settings);

@@ -296,12 +296,22 @@ pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 }
 
 /// Encode an RFC 9297 DATAGRAM capsule (`type=0x00`, `context_id=0x00`) wrapping an IP packet.
+#[allow(dead_code)]
 pub fn encode_datagram_capsule(ip_packet: &[u8]) -> Vec<u8> {
     let payload_len = 1 + ip_packet.len();
     let mut out = Vec::with_capacity(4 + payload_len);
     encode_varint(0x00, &mut out);
     encode_varint(payload_len as u64, &mut out);
     encode_varint(0x00, &mut out);
+    out.extend_from_slice(ip_packet);
+    out
+}
+
+/// Encode an HTTP/2 Cloudflare MASQUE DATAGRAM capsule (`type=0x00`, raw IP payload with no `context_id` byte).
+pub fn encode_h2_datagram_capsule(ip_packet: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + ip_packet.len());
+    encode_varint(0x00, &mut out);
+    encode_varint(ip_packet.len() as u64, &mut out);
     out.extend_from_slice(ip_packet);
     out
 }
@@ -332,8 +342,9 @@ pub fn encode_connect_ip_qpack() -> Vec<u8> {
     block.push(0xC1);
 
     push_qpack_literal(&mut block, b":authority", b"cloudflareaccess.com");
-    push_qpack_literal(&mut block, b":protocol", b"connect-ip");
+    push_qpack_literal(&mut block, b":protocol", b"cf-connect-ip");
     push_qpack_literal(&mut block, b"capsule-protocol", b"?1");
+    push_qpack_literal(&mut block, b"user-agent", b"");
     block
 }
 
@@ -502,10 +513,22 @@ mod tests {
     }
 
     #[test]
+    fn h2_datagram_capsule_has_no_context_id() {
+        let ip = vec![0x45, 0x00, 0x00, 0x20, 0xaa, 0xbb];
+        let encoded = encode_h2_datagram_capsule(&ip);
+        let (cap_type, payload, consumed) = decode_capsule(&encoded).unwrap().unwrap();
+        assert_eq!(cap_type, 0x00);
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(payload, ip.as_slice());
+    }
+
+    #[test]
     fn qpack_connect_ip_and_status_decode() {
         let req = encode_connect_ip_qpack();
         assert_eq!(&req[0..5], &[0x00, 0x00, 0xCF, 0xD7, 0xC1]);
-        assert!(req.windows(b"connect-ip".len()).any(|w| w == b"connect-ip"));
+        assert!(req
+            .windows(b"cf-connect-ip".len())
+            .any(|w| w == b"cf-connect-ip"));
 
         assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xD9]), Some(200));
         assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xFF, 0x05]), Some(403));

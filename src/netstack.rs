@@ -39,12 +39,6 @@ pub struct TunnelStack {
 impl TunnelStack {
     /// Start the userspace IP stack bound to `identity` IPs over `tunnel`.
     pub fn start(tunnel: ActiveTunnel, identity: &Identity, mtu: u16) -> Result<Self> {
-        let local_v4: Ipv4Addr = identity.ipv4.parse().unwrap_or(Ipv4Addr::new(172, 16, 0, 2));
-        let local_v6: Ipv6Addr = identity
-            .ipv6
-            .parse()
-            .unwrap_or(Ipv6Addr::new(0x2606, 0x4700, 0x0110, 0, 0, 0, 0, 2));
-
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let stack_notify = Arc::new(Notify::new());
         let (exit_tx, exit_rx) = oneshot::channel();
@@ -52,12 +46,29 @@ impl TunnelStack {
         let (
             tx_to_tunnel,
             rx_from_tunnel,
-            _transport_label,
+            transport_label,
             _gateway,
             _sni,
             _rtt_ms,
             tasks,
         ) = tunnel.into_parts();
+
+        let is_wg = transport_label.eq_ignore_ascii_case("wg")
+            || transport_label.eq_ignore_ascii_case("awg");
+        let v4_str = if is_wg && !identity.wg_ipv4.is_empty() {
+            &identity.wg_ipv4
+        } else {
+            &identity.ipv4
+        };
+        let v6_str = if is_wg && !identity.wg_ipv6.is_empty() {
+            &identity.wg_ipv6
+        } else {
+            &identity.ipv6
+        };
+        let local_v4: Ipv4Addr = v4_str.parse().unwrap_or(Ipv4Addr::new(172, 16, 0, 2));
+        let local_v6: Ipv6Addr = v6_str
+            .parse()
+            .unwrap_or(Ipv6Addr::new(0x2606, 0x4700, 0x0110, 0, 0, 0, 0, 2));
 
         let notify_clone = stack_notify.clone();
         let reactor_task = tokio::spawn(async move {
@@ -546,7 +557,10 @@ async fn run_reactor(
                     }
                 }
 
-                if !sock.may_recv() || matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
+                if guard.connect_ready
+                    && (!sock.may_recv()
+                        || matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait))
+                {
                     if !guard.peer_closed {
                         guard.peer_closed = true;
                         if let Some(w) = guard.read_waker.take() {

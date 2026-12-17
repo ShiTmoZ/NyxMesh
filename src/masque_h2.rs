@@ -2,9 +2,7 @@ use crate::cli::{DesyncMode, TlsProfile};
 use crate::desync::apply_tcp_desync;
 use crate::fragment::{FragmentConfig, FragmentingStream};
 use crate::identity::Identity;
-use crate::tls::{
-    build_masque_tls_config, decode_capsule, decode_varint, encode_datagram_capsule, ActiveTunnel,
-};
+use crate::tls::{build_masque_tls_config, decode_capsule, ActiveTunnel};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -143,14 +141,14 @@ where
         .await
         .map_err(|_| anyhow!("H2 client ready timeout"))??;
 
-    let mut req = Request::builder()
+    let req = Request::builder()
         .method(Method::CONNECT)
-        .uri("https://cloudflareaccess.com/")
-        .header("capsule-protocol", "?1")
+        .uri("cloudflareaccess.com:443")
+        .header("cf-connect-proto", "cf-connect-ip")
+        .header("pq-enabled", "false")
+        .header("user-agent", "")
         .body(())
         .context("failed to build CONNECT-IP request")?;
-    req.extensions_mut()
-        .insert(h2::ext::Protocol::from_static("connect-ip"));
 
     let (resp_fut, mut send_stream) = client
         .send_request(req, false)
@@ -181,7 +179,7 @@ where
     let out_task = tokio::spawn(async move {
         let _keep_client = client;
         while let Some(pkt) = rx_out.recv().await {
-            let capsule = encode_datagram_capsule(&pkt);
+            let capsule = crate::tls::encode_h2_datagram_capsule(&pkt);
             send_stream.reserve_capacity(capsule.len());
             if let Err(e) = send_stream.send_data(Bytes::from(capsule), false) {
                 trace!(error = %e, "H2 send_data stopped");
@@ -207,16 +205,20 @@ where
             loop {
                 match decode_capsule(&buf[consumed_total..]) {
                     Ok(Some((cap_type, payload, used))) => {
-                        if cap_type == 0x00 {
-                            if let Some((ctx_id, ctx_len)) = decode_varint(payload) {
-                                if ctx_id == 0 {
-                                    let ip_pkt = &payload[ctx_len..];
-                                    if !ip_pkt.is_empty()
-                                        && tx_in.send(ip_pkt.to_vec()).await.is_err()
-                                    {
-                                        return;
-                                    }
-                                }
+                        if cap_type == 0x00 && !payload.is_empty() {
+                            let ver = payload[0] >> 4;
+                            let ip_pkt = if ver == 4 || ver == 6 {
+                                payload
+                            } else if payload.len() > 1
+                                && payload[0] == 0
+                                && ((payload[1] >> 4) == 4 || (payload[1] >> 4) == 6)
+                            {
+                                &payload[1..]
+                            } else {
+                                &[]
+                            };
+                            if !ip_pkt.is_empty() && tx_in.send(ip_pkt.to_vec()).await.is_err() {
+                                return;
                             }
                         }
                         consumed_total += used;

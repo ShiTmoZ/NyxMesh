@@ -4,7 +4,7 @@ use crate::opener::build_noise_packet;
 use crate::tls::ActiveTunnel;
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use blake2::{Blake2s256, Digest};
+use blake2::{digest::consts::U16, digest::Mac, Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::{aead::Aead, aead::Payload, ChaCha20Poly1305, KeyInit};
 use rand::rngs::OsRng;
 use rand::Rng;
@@ -136,11 +136,14 @@ pub async fn connect_wireguard(
         sock.send(&init_pkt).await?;
         let wait = (timeout / 3).max(Duration::from_secs(2));
         if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut recv_buf)).await {
-            if let Ok(sess) =
-                process_handshake_response(&recv_buf[..n], &static_secret, &hs_state, awg)
-            {
-                session = Some(sess);
-                break;
+            match process_handshake_response(&recv_buf[..n], &static_secret, &hs_state, awg) {
+                Ok(sess) => {
+                    session = Some(sess);
+                    break;
+                }
+                Err(e) => {
+                    debug!(attempt, n, error = %e, "WireGuard response parse error");
+                }
             }
         }
         debug!(attempt, target = %target, "Retrying WireGuard handshake initiation");
@@ -233,6 +236,13 @@ pub fn decode_client_id_reserved(client_id_b64: &str) -> [u8; 3] {
         }
     }
     [0, 0, 0]
+}
+
+fn b2s_mac16(key: &[u8], data: &[u8]) -> [u8; 16] {
+    let mut mac = <Blake2sMac<U16> as Mac>::new_from_slice(key)
+        .expect("BLAKE2s MAC key length <= 32");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
 }
 
 fn b2s_hash(parts: &[&[u8]]) -> [u8; 32] {
@@ -360,19 +370,20 @@ pub(crate) fn build_handshake_initiation(
     }
     let msg_start = body.len();
     body.extend_from_slice(&awg.h1.to_le_bytes());
-    // Embed WARP 3-byte client_id inside reserved bytes [1..4] when using standard header
-    if awg.h1 == 1 {
-        body[msg_start + 1..msg_start + 4].copy_from_slice(&reserved);
-    }
     body.extend_from_slice(&sender_index.to_le_bytes());
     body.extend_from_slice(e_public.as_bytes());
     body.extend_from_slice(&enc_static);
     body.extend_from_slice(&enc_ts);
 
     let mac1_key = b2s_hash(&[WG_LABEL_MAC1, peer_public.as_bytes()]);
-    let mac1_full = hmac_b2s(&mac1_key, &body[msg_start..]);
-    body.extend_from_slice(&mac1_full[..16]);
+    let mac1 = b2s_mac16(&mac1_key, &body[msg_start..]);
+    body.extend_from_slice(&mac1);
     body.extend_from_slice(&[0u8; 16]); // mac2 = zeros
+
+    // Embed WARP 3-byte client_id into reserved bytes [1..4] after mac1 (matching wireguard-go/sing-box transport wrapper).
+    if awg.h1 == 1 {
+        body[msg_start + 1..msg_start + 4].copy_from_slice(&reserved);
+    }
 
     Ok((
         body,
@@ -523,6 +534,10 @@ mod tests {
             build_handshake_initiation(&sk, &peer_pk, [1, 2, 3], &awg_cfg).unwrap();
         assert_eq!(awg_pkt.len(), 148 + 24);
         assert_eq!(&awg_pkt[24..28], &0x1122_3344u32.to_le_bytes());
+        assert_ne!(
+            b2s_mac16(&[0u8; 32], b"test").as_slice(),
+            &hmac_b2s(&[0u8; 32], b"test")[..16]
+        );
     }
 
     #[test]

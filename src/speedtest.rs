@@ -25,22 +25,45 @@ pub struct UploadReport {
     pub mbps: f64,
 }
 
-/// Fetch Cloudflare `/cdn-cgi/trace` through `TunnelStackHandle` to confirm end-to-end WARP exit.
+/// Fetch Cloudflare `/cdn-cgi/trace` over HTTPS through `TunnelStackHandle` to confirm end-to-end WARP exit.
 pub async fn fetch_trace(stack: &TunnelStackHandle, timeout: Duration) -> Result<TraceInfo> {
-    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80);
-    let mut stream = tokio::time::timeout(timeout, stack.connect_tcp(target))
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+    let tcp = tokio::time::timeout(timeout, stack.connect_tcp(target))
         .await
         .map_err(|_| anyhow!("trace TCP connect timeout"))??;
+    run_https_trace(tcp, "1.1.1.1", timeout).await
+}
 
-    let req = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\nUser-Agent: nyxmesh/1.0\r\n\r\n";
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+/// Fetch `/cdn-cgi/trace` over HTTPS via an already-running local SOCKS5 proxy.
+pub async fn fetch_trace_via_socks5(socks_addr: SocketAddr, timeout: Duration) -> Result<TraceInfo> {
+    let tcp = socks5_connect(socks_addr, "www.cloudflare.com", 443, timeout).await?;
+    run_https_trace(tcp, "www.cloudflare.com", timeout).await
+}
+
+async fn run_https_trace<S>(stream: S, host: &str, timeout: Duration) -> Result<TraceInfo>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let tls_cfg = build_webpki_tls_config()?;
+    let connector = TlsConnector::from(tls_cfg);
+    let server_name = ServerName::try_from(host.to_string())?;
+    let mut tls = tokio::time::timeout(timeout, connector.connect(server_name, stream))
+        .await
+        .map_err(|_| anyhow!("trace TLS handshake timeout with {}", host))?
+        .with_context(|| format!("trace TLS handshake failed with {}", host))?;
+
+    let req = format!(
+        "GET /cdn-cgi/trace HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: nyxmesh/1.0\r\n\r\n",
+        host
+    );
+    tls.write_all(req.as_bytes()).await?;
+    tls.flush().await?;
 
     let mut resp_bytes = Vec::with_capacity(2048);
     let mut buf = [0u8; 1024];
     let read_fut = async {
         loop {
-            let n = stream.read(&mut buf).await?;
+            let n = tls.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
@@ -55,16 +78,6 @@ pub async fn fetch_trace(stack: &TunnelStackHandle, timeout: Duration) -> Result
 
     let text = String::from_utf8_lossy(&resp_bytes);
     parse_trace_body(&text)
-}
-
-/// Fetch `/cdn-cgi/trace` via an already-running local SOCKS5 proxy.
-pub async fn fetch_trace_via_socks5(socks_addr: SocketAddr, timeout: Duration) -> Result<TraceInfo> {
-    let mut stream = socks5_connect(socks_addr, "www.cloudflare.com", 80, timeout).await?;
-    let req = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\nUser-Agent: nyxmesh/1.0\r\n\r\n";
-    stream.write_all(req.as_bytes()).await?;
-    let mut raw = Vec::new();
-    let _ = tokio::time::timeout(timeout, stream.read_to_end(&mut raw)).await;
-    parse_trace_body(&String::from_utf8_lossy(&raw))
 }
 
 fn parse_trace_body(text: &str) -> Result<TraceInfo> {
